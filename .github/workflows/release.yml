@@ -1,0 +1,134 @@
+name: Build and Release Desktop Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            label: windows-x64
+            triple: x86_64-pc-windows-msvc
+          - platform: macos-latest
+            label: macos-arm64
+            triple: aarch64-apple-darwin
+          - platform: ubuntu-22.04
+            label: linux-x64
+            triple: x86_64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Build ssh-keeper CLI & bundled SSH proxy
+        run: cargo build --release
+
+      - name: Stage bundled SSH proxy for Tauri externalBin
+        shell: bash
+        run: |
+          mkdir -p apps/desktop/src-tauri/binaries
+          TRIPLE="${{ matrix.triple }}"
+          if [ "${{ matrix.platform }}" = "windows-latest" ]; then
+            cp target/release/ssh-keeper-wrap.exe "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}.exe"
+          else
+            cp target/release/ssh-keeper-wrap "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
+            chmod +x "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
+          fi
+          ls -lh apps/desktop/src-tauri/binaries/
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm install
+
+      - name: Build Tauri desktop app
+        working-directory: apps/desktop
+        run: npm run tauri build
+
+      - name: Collect and rename release assets (gui & cli only)
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          LABEL="${{ matrix.label }}"
+          if [ "${{ matrix.platform }}" = "windows-latest" ]; then
+            cp target/release/ssh-keeper.exe "release-assets/ssh-keeper-cli-${LABEL}.exe"
+            EXE_FILE=$(find apps/desktop/src-tauri/target/release/bundle/nsis -type f -name "*.exe" | head -n 1)
+            MSI_FILE=$(find apps/desktop/src-tauri/target/release/bundle/msi -type f -name "*.msi" | head -n 1)
+            [ -n "$EXE_FILE" ] && cp "$EXE_FILE" "release-assets/ssh-keeper-gui-${LABEL}-setup.exe"
+            [ -n "$MSI_FILE" ] && cp "$MSI_FILE" "release-assets/ssh-keeper-gui-${LABEL}.msi"
+          elif [ "${{ matrix.platform }}" = "macos-latest" ]; then
+            cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
+            DMG_FILE=$(find apps/desktop/src-tauri/target/release/bundle/dmg -type f -name "*.dmg" | head -n 1)
+            [ -n "$DMG_FILE" ] && cp "$DMG_FILE" "release-assets/ssh-keeper-gui-${LABEL}.dmg"
+          else
+            cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
+            APPIMAGE_FILE=$(find apps/desktop/src-tauri/target/release/bundle/appimage -type f -name "*.AppImage" | head -n 1)
+            DEB_FILE=$(find apps/desktop/src-tauri/target/release/bundle/deb -type f -name "*.deb" | head -n 1)
+            [ -n "$APPIMAGE_FILE" ] && cp "$APPIMAGE_FILE" "release-assets/ssh-keeper-gui-${LABEL}.AppImage"
+            [ -n "$DEB_FILE" ] && cp "$DEB_FILE" "release-assets/ssh-keeper-gui-${LABEL}.deb"
+          fi
+          ls -lh release-assets/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-keeper-${{ matrix.label }}
+          path: release-assets/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform assets
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh all-assets/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release delete "$TAG" -y --repo "${{ github.repository }}" 2>/dev/null || true
+          gh release create "$TAG" all-assets/* \
+            --repo "${{ github.repository }}" \
+            --title "SSH Keeper $TAG" \
+            --notes "Cross-platform SSH password manager & keepalive helper for VS Code Remote-SSH.
+
+          ### Desktop GUI Installers (Recommended — all components bundled)
+          - **Windows (x64)**: \`ssh-keeper-gui-windows-x64-setup.exe\` or \`ssh-keeper-gui-windows-x64.msi\`
+          - **macOS (Apple Silicon)**: \`ssh-keeper-gui-macos-arm64.dmg\`
+          - **Linux (x64)**: \`ssh-keeper-gui-linux-x64.AppImage\` or \`ssh-keeper-gui-linux-x64.deb\`
+
+          ### Standalone CLI (Optional, headless)
+          - **Windows**: \`ssh-keeper-cli-windows-x64.exe\`
+          - **macOS**: \`ssh-keeper-cli-macos-arm64\`
+          - **Linux**: \`ssh-keeper-cli-linux-x64\`"

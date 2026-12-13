@@ -1,0 +1,354 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use directories::BaseDirs;
+
+use crate::model::{HostProfile, KeepaliveConfig};
+
+const BLOCK_START: &str = "# >>> ssh-keeper managed start >>>";
+const BLOCK_END: &str = "# <<< ssh-keeper managed end <<<";
+
+/// Returns the default `~/.ssh/config` path.
+pub fn default_ssh_config_path() -> Result<PathBuf> {
+    let base = BaseDirs::new().context("unable to determine home directory")?;
+    Ok(base.home_dir().join(".ssh").join("config"))
+}
+
+/// Render the managed SSH config block for the given hosts and default keepalive.
+pub fn render_managed_block(hosts: &[HostProfile], defaults: &KeepaliveConfig) -> String {
+    let mut lines = Vec::new();
+    lines.push(BLOCK_START.to_string());
+    lines.push("# Managed automatically by ssh-keeper. Manual edits inside this block will be overwritten.".to_string());
+
+    for host in hosts {
+        let ka = host.effective_keepalive(defaults);
+        lines.push(String::new());
+        lines.push(format!("Host {}", host.alias));
+        lines.push(format!("    HostName {}", host.hostname));
+        lines.push(format!("    User {}", host.user));
+        lines.push(format!("    Port {}", host.port));
+        if let Some(ref key) = host.identity_file {
+            if !key.trim().is_empty() {
+                lines.push(format!("    IdentityFile {}", key.trim()));
+            }
+        }
+        if let Some(ref jump) = host.proxy_jump {
+            if !jump.trim().is_empty() {
+                lines.push(format!("    ProxyJump {}", jump.trim()));
+            }
+        }
+        if ka.enabled {
+            lines.push(format!(
+                "    ServerAliveInterval {}",
+                ka.server_alive_interval
+            ));
+            lines.push(format!(
+                "    ServerAliveCountMax {}",
+                ka.server_alive_count_max
+            ));
+            lines.push(format!(
+                "    TCPKeepAlive {}",
+                if ka.tcp_keep_alive { "yes" } else { "no" }
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(BLOCK_END.to_string());
+    lines.join("\n")
+}
+
+/// Safely replace or append the ssh-keeper managed block inside `~/.ssh/config`
+/// without altering any user-authored configuration outside the markers.
+pub fn sync_ssh_config(
+    config_path: &Path,
+    hosts: &[HostProfile],
+    defaults: &KeepaliveConfig,
+) -> Result<()> {
+    if let Some(parent) = config_path.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    let existing = if config_path.exists() {
+        fs::read_to_string(config_path)
+            .with_context(|| format!("failed to read {}", config_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let block = render_managed_block(hosts, defaults);
+    let updated = replace_or_append_block(&existing, &block);
+
+    fs::write(config_path, updated)
+        .with_context(|| format!("failed to write {}", config_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
+
+fn replace_or_append_block(existing: &str, new_block: &str) -> String {
+    if let (Some(start), Some(end)) = (existing.find(BLOCK_START), existing.find(BLOCK_END)) {
+        if start < end {
+            let after_end = end + BLOCK_END.len();
+            let prefix = existing[..start].trim_end_matches('\n');
+            let suffix = existing[after_end..].trim_start_matches('\n');
+
+            let mut out = String::new();
+            if !prefix.is_empty() {
+                out.push_str(prefix);
+                out.push_str("\n\n");
+            }
+            out.push_str(new_block);
+            out.push('\n');
+            if !suffix.is_empty() {
+                out.push('\n');
+                out.push_str(suffix);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            return out;
+        }
+    }
+
+    let trimmed = existing.trim_end();
+    if trimmed.is_empty() {
+        format!("{new_block}\n")
+    } else {
+        format!("{trimmed}\n\n{new_block}\n")
+    }
+}
+
+/// Parse existing host entries from an `~/.ssh/config` file for import.
+/// Ignores wildcard patterns like `Host *` or `Host *.example.com`.
+pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
+    let mut results = Vec::new();
+    let mut current_aliases: Vec<String> = Vec::new();
+    let mut hostname: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut port: u16 = 22;
+    let mut identity_file: Option<String> = None;
+    let mut proxy_jump: Option<String> = None;
+    let mut alive_interval: Option<u32> = None;
+    let mut alive_count: Option<u32> = None;
+    let mut tcp_keep_alive: Option<bool> = None;
+
+    let flush = |aliases: &mut Vec<String>,
+                 hostname: &mut Option<String>,
+                 user: &mut Option<String>,
+                 port: &mut u16,
+                 identity_file: &mut Option<String>,
+                 proxy_jump: &mut Option<String>,
+                 alive_interval: &mut Option<u32>,
+                 alive_count: &mut Option<u32>,
+                 tcp_keep_alive: &mut Option<bool>,
+                 out: &mut Vec<HostProfile>| {
+        if !aliases.is_empty() {
+            let now = Utc::now();
+            for alias in aliases.drain(..) {
+                if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
+                    continue;
+                }
+                let hn = hostname.clone().unwrap_or_else(|| alias.clone());
+                let usr = user.clone().unwrap_or_else(|| "root".to_string());
+                let keepalive = if alive_interval.is_some()
+                    || alive_count.is_some()
+                    || tcp_keep_alive.is_some()
+                {
+                    let def = KeepaliveConfig::default();
+                    Some(KeepaliveConfig {
+                        enabled: true,
+                        server_alive_interval: alive_interval.unwrap_or(def.server_alive_interval),
+                        server_alive_count_max: alive_count.unwrap_or(def.server_alive_count_max),
+                        tcp_keep_alive: tcp_keep_alive.unwrap_or(def.tcp_keep_alive),
+                    })
+                } else {
+                    None
+                };
+                out.push(HostProfile {
+                    alias,
+                    hostname: hn,
+                    port: *port,
+                    user: usr,
+                    identity_file: identity_file.clone(),
+                    proxy_jump: proxy_jump.clone(),
+                    remote_path: None,
+                    notes: None,
+                    keepalive,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+        }
+        *hostname = None;
+        *user = None;
+        *port = 22;
+        *identity_file = None;
+        *proxy_jump = None;
+        *alive_interval = None;
+        *alive_count = None;
+        *tcp_keep_alive = None;
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, val) = match split_key_value(line) {
+            Some(pair) => pair,
+            None => continue,
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                flush(
+                    &mut current_aliases,
+                    &mut hostname,
+                    &mut user,
+                    &mut port,
+                    &mut identity_file,
+                    &mut proxy_jump,
+                    &mut alive_interval,
+                    &mut alive_count,
+                    &mut tcp_keep_alive,
+                    &mut results,
+                );
+                current_aliases = val.split_whitespace().map(|s| s.to_string()).collect();
+            }
+            "hostname" => hostname = Some(val.to_string()),
+            "user" => user = Some(val.to_string()),
+            "port" => {
+                if let Ok(p) = val.parse::<u16>() {
+                    port = p;
+                }
+            }
+            "identityfile" => identity_file = Some(val.to_string()),
+            "proxyjump" => proxy_jump = Some(val.to_string()),
+            "serveraliveinterval" => alive_interval = val.parse().ok(),
+            "serveralivecountmax" => alive_count = val.parse().ok(),
+            "tcpkeepalive" => {
+                tcp_keep_alive = Some(val.eq_ignore_ascii_case("yes") || val == "1");
+            }
+            _ => {}
+        }
+    }
+
+    flush(
+        &mut current_aliases,
+        &mut hostname,
+        &mut user,
+        &mut port,
+        &mut identity_file,
+        &mut proxy_jump,
+        &mut alive_interval,
+        &mut alive_count,
+        &mut tcp_keep_alive,
+        &mut results,
+    );
+
+    results
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    if let Some((k, v)) = line.split_once('=') {
+        let k = k.trim();
+        let v = v.trim().trim_matches('"');
+        if !k.is_empty() && !v.is_empty() {
+            return Some((k, v));
+        }
+    }
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let k = parts.next()?.trim();
+    let v = parts.next()?.trim().trim_matches('"');
+    if !k.is_empty() && !v.is_empty() {
+        Some((k, v))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sync_preserves_user_entries_and_updates_block() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config");
+        fs::write(&path, "Host manual\n    HostName 1.2.3.4\n    User bob\n").unwrap();
+
+        let host = HostProfile {
+            alias: "gpu-box".into(),
+            hostname: "10.0.0.8".into(),
+            port: 2222,
+            user: "gilgamesh".into(),
+            identity_file: None,
+            proxy_jump: None,
+            remote_path: None,
+            notes: None,
+            keepalive: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let enabled_ka = KeepaliveConfig {
+            enabled: true,
+            ..KeepaliveConfig::default()
+        };
+        sync_ssh_config(&path, &[host.clone()], &enabled_ka).unwrap();
+        let content1 = fs::read_to_string(&path).unwrap();
+        assert!(content1.contains("Host manual"));
+        assert!(content1.contains("Host gpu-box"));
+        assert!(content1.contains("ServerAliveInterval 60"));
+
+        // Re-sync with keepalive disabled should omit ServerAliveInterval
+        let mut host2 = host;
+        host2.port = 2200;
+        sync_ssh_config(&path, &[host2], &KeepaliveConfig::default()).unwrap();
+        let content2 = fs::read_to_string(&path).unwrap();
+        assert_eq!(content2.matches(BLOCK_START).count(), 1);
+        assert!(content2.contains("Port 2200"));
+        assert!(!content2.contains("Port 2222"));
+        assert!(!content2.contains("ServerAliveInterval"));
+        assert!(content2.contains("Host manual"));
+    }
+
+    #[test]
+    fn parse_existing_hosts_ignores_wildcards() {
+        let sample = r#"
+Host *
+    ServerAliveInterval 30
+
+Host dev-server
+    HostName 192.168.1.50
+    User alice
+    Port 2202
+    ServerAliveInterval 45
+"#;
+        let parsed = parse_ssh_config_hosts(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].alias, "dev-server");
+        assert_eq!(parsed[0].hostname, "192.168.1.50");
+        assert_eq!(parsed[0].user, "alice");
+        assert_eq!(parsed[0].port, 2202);
+        assert_eq!(
+            parsed[0].keepalive.as_ref().unwrap().server_alive_interval,
+            45
+        );
+    }
+}

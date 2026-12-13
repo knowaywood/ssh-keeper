@@ -1,0 +1,83 @@
+export interface KeepaliveConfig {
+  enabled: boolean;
+  server_alive_interval: number;
+  server_alive_count_max: number;
+  tcp_keep_alive: boolean;
+}
+
+export type VaultBackendMode = "auto" | "keyring" | "encrypted_file";
+
+export interface AppSettings {
+  default_keepalive: KeepaliveConfig;
+  auto_accept_host_key: boolean;
+  auto_record_passwords: boolean;
+  vault_backend: VaultBackendMode;
+  previous_vscode_ssh_path?: string | null;
+  system_ssh_path?: string | null;
+  initial_ssh_config_imported?: boolean;
+}
+
+export interface HostProfile {
+  alias: string;
+  hostname: string;
+  port: number;
+  user: string;
+  identity_file?: string | null;
+  proxy_jump?: string | null;
+  remote_path?: string | null;
+  notes?: string | null;
+  keepalive?: KeepaliveConfig | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HostView {
+  profile: HostProfile;
+  has_password: boolean;
+  credential_key: string;
+  effective_keepalive: KeepaliveConfig;
+}
+
+export interface VscodeStatusView {
+  settings_path: string;
+  wrapper_path?: string | null;
+  wrapper_exists: boolean;
+  current_remote_ssh_path?: string | null;
+  is_bound: boolean;
+}
+
+export interface DashboardSnapshot {
+  app_version: string;
+  config_dir: string;
+  settings: AppSettings;
+  hosts: HostView[];
+  vscode: VscodeStatusView;
+}
+
+export interface UpdateInfo {
+  latestVersion: string;
+  releaseUrl: string;
+  notes: string;
+  hasUpdate: boolean;
+}
+
+export interface SaveHostRequest {
+  alias: string;
+  hostname: string;
+  port: number;
+  user: string;
+  password?: string | null;
+  clear_password: boolean;
+  identity_file?: string | null;
+  proxy_jump?: string | null;
+  remote_path?: string | null;
+  notes?: string | null;
+  keepalive?: KeepaliveConfig | null;
+  auto_sync: boolean;
+}
+
+export interface ConnectionTestResult {
+  reachable: boolean;
+  latency_ms?: number | null;
+  message: string;
+}

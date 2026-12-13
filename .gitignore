@@ -1,0 +1,9 @@
+/target
+/apps/desktop/src-tauri/target
+/apps/desktop/src-tauri/binaries
+/apps/desktop/dist
+/apps/desktop/node_modules
+/.cargo/config.toml
+Cargo.lock
+*.tmp
+.DS_Store
