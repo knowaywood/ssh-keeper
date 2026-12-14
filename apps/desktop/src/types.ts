@@ -7,11 +7,14 @@ export interface KeepaliveConfig {
 
 export type VaultBackendMode = "auto" | "keyring" | "encrypted_file";
 
+export type ThemeMode = "system" | "light" | "dark";
+
 export interface AppSettings {
   default_keepalive: KeepaliveConfig;
   auto_accept_host_key: boolean;
   auto_record_passwords: boolean;
   vault_backend: VaultBackendMode;
+  theme: ThemeMode;
   previous_vscode_ssh_path?: string | null;
   system_ssh_path?: string | null;
   initial_ssh_config_imported?: boolean;

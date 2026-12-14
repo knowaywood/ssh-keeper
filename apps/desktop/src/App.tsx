@@ -13,12 +13,15 @@ import {
   Link2,
   Link2Off,
   Lock,
+  Monitor,
+  Moon,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Server,
   Settings,
+  Sun,
   Terminal,
   Trash2,
   X,
@@ -31,6 +34,7 @@ import type {
   DashboardSnapshot,
   HostView,
   SaveHostRequest,
+  ThemeMode,
   UpdateInfo,
   VaultBackendMode,
 } from "./types";
@@ -109,6 +113,21 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, []);
+
+  useEffect(() => {
+    const mode: ThemeMode = snapshot?.settings.theme ?? "system";
+    const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const resolved =
+        mode === "system" ? (mql.matches ? "dark" : "light") : mode;
+      document.documentElement.setAttribute("data-theme", resolved);
+    };
+    apply();
+    if (mode === "system") {
+      mql.addEventListener("change", apply);
+      return () => mql.removeEventListener("change", apply);
+    }
+  }, [snapshot?.settings.theme]);
 
   useEffect(() => {
     if (!revealed) return;
@@ -306,6 +325,24 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleChangeTheme = async (mode: ThemeMode) => {
+    if (!snapshot) return;
+    const nextSettings: AppSettings = {
+      ...snapshot.settings,
+      theme: mode,
+    };
+    // Optimistically apply immediately for zero-latency visual switch
+    setSnapshot({ ...snapshot, settings: nextSettings });
+    setSettingsDraft((curr) => (curr ? { ...curr, theme: mode } : nextSettings));
+    try {
+      const next = await api.updateSettings(nextSettings);
+      setSnapshot(next);
+      setSettingsDraft(next.settings);
+    } catch (err) {
+      showToast("err", String(err));
+    }
+  };
+
   const handleCheckUpdate = async () => {
     if (!snapshot) return;
     setCheckingUpdate(true);
@@ -391,6 +428,39 @@ export const App: React.FC = () => {
                 <Link2 size={15} /> Bind VS Code
               </>
             )}
+          </button>
+        </div>
+
+        <div className="theme-switcher" role="group" aria-label="Theme">
+          <button
+            type="button"
+            className={`theme-btn ${
+              snapshot.settings.theme === "light" ? "active" : ""
+            }`}
+            onClick={() => void handleChangeTheme("light")}
+            title="Light theme"
+          >
+            <Sun size={14} /> Light
+          </button>
+          <button
+            type="button"
+            className={`theme-btn ${
+              snapshot.settings.theme === "dark" ? "active" : ""
+            }`}
+            onClick={() => void handleChangeTheme("dark")}
+            title="Dark theme"
+          >
+            <Moon size={14} /> Dark
+          </button>
+          <button
+            type="button"
+            className={`theme-btn ${
+              snapshot.settings.theme === "system" ? "active" : ""
+            }`}
+            onClick={() => void handleChangeTheme("system")}
+            title="Follow system appearance"
+          >
+            <Monitor size={14} /> Auto
           </button>
         </div>
 
@@ -609,6 +679,27 @@ export const App: React.FC = () => {
             </header>
 
             <form className="settings-form" onSubmit={handleSaveSettings}>
+              <div className="card">
+                <h3>Appearance</h3>
+                <div className="form-grid">
+                  <label className="field">
+                    <span>Theme</span>
+                    <select
+                      value={settingsDraft.theme}
+                      onChange={(e) => {
+                        const mode = e.target.value as ThemeMode;
+                        setSettingsDraft({ ...settingsDraft, theme: mode });
+                        void handleChangeTheme(mode);
+                      }}
+                    >
+                      <option value="system">System (follow OS)</option>
+                      <option value="light">Light</option>
+                      <option value="dark">Dark</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
               <div className="card">
                 <h3>Global SSH Keepalive</h3>
                 <p className="muted">

@@ -8,7 +8,9 @@ pub mod vault;
 pub mod vscode;
 
 pub use launcher::ConnectionTestResult;
-pub use model::{AppSettings, AppState, HostProfile, KeepaliveConfig, VaultBackendMode};
+pub use model::{
+    AppSettings, AppState, HostProfile, KeepaliveConfig, ThemeMode, VaultBackendMode,
+};
 pub use os_auth::verify_os_user;
 pub use store::ConfigStore;
 pub use vault::{ActiveVaultBackend, PasswordVault};

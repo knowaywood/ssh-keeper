@@ -89,6 +89,18 @@ pub enum VaultBackendMode {
     EncryptedFile,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Follow the operating system appearance preference.
+    #[default]
+    System,
+    /// Light appearance.
+    Light,
+    /// Dark appearance.
+    Dark,
+}
+
 /// Global application settings shared by CLI, wrapper, and desktop GUI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
@@ -104,6 +116,9 @@ pub struct AppSettings {
     /// Preferred password storage backend.
     #[serde(default)]
     pub vault_backend: VaultBackendMode,
+    /// Desktop UI theme mode (`system`, `light`, or `dark`).
+    #[serde(default)]
+    pub theme: ThemeMode,
     /// Original VS Code `remote.SSH.path` saved before binding, so it can be restored cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_vscode_ssh_path: Option<String>,
@@ -126,6 +141,7 @@ impl Default for AppSettings {
             auto_accept_host_key: false,
             auto_record_passwords: true,
             vault_backend: VaultBackendMode::Auto,
+            theme: ThemeMode::System,
             previous_vscode_ssh_path: None,
             system_ssh_path: None,
             initial_ssh_config_imported: false,

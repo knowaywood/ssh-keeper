@@ -19,7 +19,7 @@ export const isTauriRuntime = (): boolean =>
 
 // In-memory demo state for browser preview (`npm run dev` outside Tauri).
 let mockState: DashboardSnapshot = {
-  app_version: "0.1.0",
+  app_version: "0.1.1",
   config_dir: "~/.config/ssh-keeper (Preview Mode)",
   settings: {
     default_keepalive: {
@@ -31,6 +31,7 @@ let mockState: DashboardSnapshot = {
     auto_accept_host_key: false,
     auto_record_passwords: true,
     vault_backend: "auto",
+    theme: "system",
   },
   hosts: [
     {
