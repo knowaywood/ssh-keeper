@@ -87,10 +87,11 @@ jobs:
             [ -n "$DMG_FILE" ] && cp "$DMG_FILE" "release-assets/ssh-keeper-gui-${LABEL}.dmg"
           else
             cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
-            APPIMAGE_FILE=$(find apps/desktop/src-tauri/target/release/bundle/appimage -type f -name "*.AppImage" | head -n 1)
-            DEB_FILE=$(find apps/desktop/src-tauri/target/release/bundle/deb -type f -name "*.deb" | head -n 1)
-            [ -n "$APPIMAGE_FILE" ] && cp "$APPIMAGE_FILE" "release-assets/ssh-keeper-gui-${LABEL}.AppImage"
-            [ -n "$DEB_FILE" ] && cp "$DEB_FILE" "release-assets/ssh-keeper-gui-${LABEL}.deb"
+            # linuxdeploy also leaves its own *.AppImage tools in this directory.
+            VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+            BUNDLE=apps/desktop/src-tauri/target/release/bundle
+            cp "$BUNDLE/appimage/SSH Keeper_${VERSION}_amd64.AppImage" "release-assets/ssh-keeper-gui-${LABEL}.AppImage"
+            cp "$BUNDLE/deb/SSH Keeper_${VERSION}_amd64.deb" "release-assets/ssh-keeper-gui-${LABEL}.deb"
           fi
           ls -lh release-assets/
 
