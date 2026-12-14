@@ -109,6 +109,26 @@ jobs:
           path: all-assets
           merge-multiple: true
 
+      - name: Generate latest.json manifest
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          cat > all-assets/latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "release_url": "https://github.com/${{ github.repository }}/releases/tag/${TAG}",
+            "notes": "SSH Keeper ${TAG} — Cross-platform SSH password manager & keepalive helper for VS Code Remote-SSH.",
+            "downloads": {
+              "windows": "${BASE_URL}/ssh-keeper-gui-windows-x64-setup.exe",
+              "macos": "${BASE_URL}/ssh-keeper-gui-macos-arm64.dmg",
+              "linux": "${BASE_URL}/ssh-keeper-gui-linux-x64.AppImage"
+            }
+          }
+          EOF
+          cat all-assets/latest.json
+
       - name: List release assets
         run: ls -lh all-assets/
 

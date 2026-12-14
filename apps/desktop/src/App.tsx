@@ -89,12 +89,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void refresh().then(() => {
-      // Silent update check once on startup
+      // Silent update check once on startup via GitHub CDN latest.json
       void api
-        .getDashboard()
-        .then((d) => api.checkForUpdates(d.app_version))
+        .checkForUpdates()
         .then((info) => {
-          if (info.hasUpdate) setUpdateInfo(info);
+          if (info.has_update) setUpdateInfo(info);
         })
         .catch(() => {});
     });
@@ -347,9 +346,9 @@ export const App: React.FC = () => {
     if (!snapshot) return;
     setCheckingUpdate(true);
     try {
-      const info = await api.checkForUpdates(snapshot.app_version);
+      const info = await api.checkForUpdates();
       setUpdateInfo(info);
-      if (info.hasUpdate) {
+      if (info.has_update) {
         setUpdateModalOpen(true);
       } else {
         showToast("ok", `You are on the latest version (v${snapshot.app_version})`);
@@ -466,11 +465,11 @@ export const App: React.FC = () => {
 
         <button
           className={`btn full sm ${
-            updateInfo?.hasUpdate ? "primary" : "secondary"
+            updateInfo?.has_update ? "primary" : "secondary"
           }`}
           disabled={checkingUpdate}
           onClick={
-            updateInfo?.hasUpdate
+            updateInfo?.has_update
               ? () => setUpdateModalOpen(true)
               : handleCheckUpdate
           }
@@ -478,8 +477,8 @@ export const App: React.FC = () => {
           <ArrowUpCircle size={15} />
           {checkingUpdate
             ? "Checking..."
-            : updateInfo?.hasUpdate
-            ? `Update Available (v${updateInfo.latestVersion})`
+            : updateInfo?.has_update
+            ? `Update Available (v${updateInfo.latest_version})`
             : `Check Updates (v${snapshot.app_version})`}
         </button>
       </aside>
@@ -985,7 +984,7 @@ export const App: React.FC = () => {
             <div className="modal-header">
               <h3 className="reveal-title">
                 <ArrowUpCircle size={17} /> New Version v
-                {updateInfo.latestVersion}
+                {updateInfo.latest_version}
               </h3>
               <button
                 className="icon-btn"
@@ -998,7 +997,7 @@ export const App: React.FC = () => {
             <div className="modal-body">
               <div className="muted">
                 Current: v{snapshot.app_version} → Latest: v
-                {updateInfo.latestVersion} (Run the new installer to upgrade in
+                {updateInfo.latest_version} (Run the new installer to upgrade in
                 place; all hosts and passwords are preserved.)
               </div>
               {updateInfo.notes && (
@@ -1008,16 +1007,20 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="btn secondary"
-                  onClick={() => setUpdateModalOpen(false)}
+                  onClick={() =>
+                    void api.openExternalUrl(updateInfo.release_url)
+                  }
                 >
-                  Later
+                  Release Page
                 </button>
                 <button
                   type="button"
                   className="btn primary"
-                  onClick={() => void api.openExternalUrl(updateInfo.releaseUrl)}
+                  onClick={() =>
+                    void api.openExternalUrl(updateInfo.download_url)
+                  }
                 >
-                  <ExternalLink size={14} /> Download Release
+                  <ExternalLink size={14} /> Download Installer
                 </button>
               </div>
             </div>

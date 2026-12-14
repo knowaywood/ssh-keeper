@@ -24,6 +24,7 @@ pub fn run() {
             commands::open_in_terminal,
             commands::test_host_connection,
             commands::reveal_host_password,
+            commands::check_for_updates,
             commands::open_external_url,
         ])
         .run(tauri::generate_context!())

@@ -193,42 +193,16 @@ export const api = {
     window.open(url, "_blank", "noopener,noreferrer");
   },
 
-  async checkForUpdates(currentVersion: string): Promise<UpdateInfo> {
-    const resp = await fetch(
-      "https://api.github.com/repos/knowaywood/ssh-keeper/releases/latest",
-      { headers: { Accept: "application/vnd.github+json" } }
-    );
-    if (!resp.ok) {
-      throw new Error(`Update check failed (HTTP ${resp.status})`);
+  async checkForUpdates(): Promise<UpdateInfo> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateInfo>("check_for_updates");
     }
-    const data = (await resp.json()) as {
-      tag_name?: string;
-      html_url?: string;
-      body?: string;
-    };
-    const latestTag = (data.tag_name ?? "").trim();
-    const latestVersion = latestTag.replace(/^v/i, "");
-    const releaseUrl =
-      data.html_url || "https://github.com/knowaywood/ssh-keeper/releases";
-    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
     return {
-      latestVersion: latestVersion || currentVersion,
-      releaseUrl,
-      notes: (data.body ?? "").trim(),
-      hasUpdate,
+      latest_version: mockState.app_version,
+      release_url: "https://github.com/knowaywood/ssh-keeper/releases",
+      download_url: "https://github.com/knowaywood/ssh-keeper/releases",
+      notes: "",
+      has_update: false,
     };
   },
 };
-
-function compareSemver(a: string, b: string): number {
-  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
-  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da > db) return 1;
-    if (da < db) return -1;
-  }
-  return 0;
-}

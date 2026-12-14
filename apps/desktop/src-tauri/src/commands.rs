@@ -442,6 +442,117 @@ pub fn reveal_host_password(alias: String) -> Result<String, String> {
         .ok_or_else(|| format!("Password entry not found for host {alias}"))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfoView {
+    pub latest_version: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub notes: String,
+    pub has_update: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LatestManifest {
+    version: String,
+    release_url: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    downloads: LatestDownloads,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LatestDownloads {
+    windows: Option<String>,
+    macos: Option<String>,
+    linux: Option<String>,
+}
+
+const LATEST_MANIFEST_URL: &str =
+    "https://github.com/knowaywood/ssh-keeper/releases/latest/download/latest.json";
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateInfoView, String> {
+    tauri::async_runtime::spawn_blocking(check_for_updates_blocking)
+        .await
+        .map_err(|e| format!("Update check task failed: {e}"))?
+}
+
+fn check_for_updates_blocking() -> Result<UpdateInfoView, String> {
+    let current_version = env!("CARGO_PKG_VERSION");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(format!("ssh-keeper/{current_version}"))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+    let resp = client
+        .get(LATEST_MANIFEST_URL)
+        .send()
+        .map_err(|e| format!("Network error while checking updates: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Update check failed (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+
+    let manifest: LatestManifest = resp
+        .json()
+        .map_err(|e| format!("Invalid update manifest format: {e}"))?;
+
+    let latest_version = manifest.version.trim().trim_start_matches('v').to_string();
+    let has_update = compare_semver(&latest_version, current_version) > 0;
+
+    let os_download = {
+        #[cfg(target_os = "windows")]
+        {
+            manifest.downloads.windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            manifest.downloads.macos
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            manifest.downloads.linux
+        }
+    };
+
+    let download_url = os_download.unwrap_or_else(|| manifest.release_url.clone());
+
+    Ok(UpdateInfoView {
+        latest_version,
+        release_url: manifest.release_url,
+        download_url,
+        notes: manifest.notes,
+        has_update,
+    })
+}
+
+fn compare_semver(a: &str, b: &str) -> i32 {
+    let parse = |s: &str| -> Vec<u32> {
+        s.split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let pa = parse(a);
+    let pb = parse(b);
+    let len = pa.len().max(pb.len());
+    for i in 0..len {
+        let da = pa.get(i).copied().unwrap_or(0);
+        let db = pb.get(i).copied().unwrap_or(0);
+        if da > db {
+            return 1;
+        }
+        if da < db {
+            return -1;
+        }
+    }
+    0
+}
+
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {

@@ -58,10 +58,11 @@ export interface DashboardSnapshot {
 }
 
 export interface UpdateInfo {
-  latestVersion: string;
-  releaseUrl: string;
+  latest_version: string;
+  release_url: string;
+  download_url: string;
   notes: string;
-  hasUpdate: boolean;
+  has_update: boolean;
 }
 
 export interface SaveHostRequest {
