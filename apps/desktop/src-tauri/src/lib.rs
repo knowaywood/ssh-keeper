@@ -12,6 +12,7 @@ pub fn run() {
                 let _ = win.set_focus();
             }
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard,
             commands::save_host,
@@ -25,6 +26,7 @@ pub fn run() {
             commands::test_host_connection,
             commands::reveal_host_password,
             commands::check_for_updates,
+            commands::install_update,
             commands::open_external_url,
         ])
         .run(tauri::generate_context!())

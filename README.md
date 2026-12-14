@@ -16,7 +16,7 @@ A cross-platform (Windows / macOS / Linux) SSH password manager and keepalive he
   - Viewing a saved password in the GUI or CLI requires OS account verification (Windows Hello / CredUI, macOS login password, Linux Polkit / sudo), while automated VS Code connections remain completely prompt-free.
 - **Auto-Import `~/.ssh/config` & Quick Launch**
   - Automatically reads existing hosts from `~/.ssh/config` on first launch.
-  - One-click **VS Code**, **Terminal**, and **TCP Ping** per host, plus lightweight in-app GitHub Release update checking.
+  - One-click **VS Code**, **Terminal**, and **TCP Ping** per host, plus signed in-app updates from GitHub Releases.
 
 ## Project Structure
 
@@ -37,6 +37,16 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
+
+## Updating the desktop app
+
+Users of v0.1.1 and earlier must run the new installer once. Keep the same installation format. From v0.1.4 onward, select **Check Updates → Update & Restart**. SSH Keeper verifies the package signature and version before installing. A system permission prompt may appear. Saved hosts and credentials stay in place.
+
+The release workflow signs Windows NSIS and MSI installers, the macOS app archive, and Linux AppImage and DEB packages. It also keeps the manual installer links in `latest.json` for older clients. The macOS DMG is for manual installation.
+
+For automatic publishing, set the GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY` to the private key matching the public key in `apps/desktop/src-tauri/tauri.conf.json`. For an encrypted key, set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` too. Back up the key securely and reuse it across releases. The tag must match the desktop Cargo and Tauri versions.
+
+Without a repository signing key, Actions builds the packages and leaves publication to the maintainer. Extract all three build artifacts into `all-assets/`, then run `node .github/scripts/sign-updates.mjs` from the repository root with `GITHUB_REPOSITORY`, `GITHUB_REF_NAME` and the signing variables set locally. Publish the packages together with the generated `latest.json`.
 
 ## Building from Source
 

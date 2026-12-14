@@ -19,7 +19,7 @@ export const isTauriRuntime = (): boolean =>
 
 // In-memory demo state for browser preview (`npm run dev` outside Tauri).
 let mockState: DashboardSnapshot = {
-  app_version: "0.1.1",
+  app_version: "0.1.4",
   config_dir: "~/.config/ssh-keeper (Preview Mode)",
   settings: {
     default_keepalive: {
@@ -193,6 +193,10 @@ export const api = {
     window.open(url, "_blank", "noopener,noreferrer");
   },
 
+  async installUpdate(version: string): Promise<void> {
+    return invoke<void>("install_update", { version });
+  },
+
   async checkForUpdates(): Promise<UpdateInfo> {
     if (isTauriRuntime()) {
       return invoke<UpdateInfo>("check_for_updates");
@@ -200,7 +204,6 @@ export const api = {
     return {
       latest_version: mockState.app_version,
       release_url: "https://github.com/knowaywood/ssh-keeper/releases",
-      download_url: "https://github.com/knowaywood/ssh-keeper/releases",
       notes: "",
       has_update: false,
     };

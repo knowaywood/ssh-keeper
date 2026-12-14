@@ -6,7 +6,6 @@ import {
   Code2,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   HeartPulse,
   KeyRound,
@@ -65,7 +64,9 @@ export const App: React.FC = () => {
   const [settingsDraft, setSettingsDraft] = useState<AppSettings | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(true);
+  const [installing, setInstalling] = useState(false);
+  const [updateError, setUpdateError] = useState("");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   const showToast = (type: "ok" | "err", text: string) => {
@@ -95,7 +96,8 @@ export const App: React.FC = () => {
         .then((info) => {
           if (info.has_update) setUpdateInfo(info);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setCheckingUpdate(false));
     });
     const handleFocus = () => {
       void refresh();
@@ -339,6 +341,25 @@ export const App: React.FC = () => {
       setSettingsDraft(next.settings);
     } catch (err) {
       showToast("err", String(err));
+    }
+  };
+
+  const closeUpdate = () => {
+    if (installing) return;
+    setUpdateModalOpen(false);
+    setUpdateError("");
+    setUpdateInfo(null);
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.has_update || installing) return;
+    setInstalling(true);
+    setUpdateError("");
+    try {
+      await api.installUpdate(updateInfo.latest_version);
+    } catch (err) {
+      setUpdateError(String(err));
+      setInstalling(false);
     }
   };
 
@@ -978,7 +999,7 @@ export const App: React.FC = () => {
       {updateModalOpen && updateInfo && (
         <div
           className="modal-backdrop"
-          onClick={() => setUpdateModalOpen(false)}
+          onClick={closeUpdate}
         >
           <div className="modal modal-sm" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
@@ -988,7 +1009,8 @@ export const App: React.FC = () => {
               </h3>
               <button
                 className="icon-btn"
-                onClick={() => setUpdateModalOpen(false)}
+                onClick={closeUpdate}
+                disabled={installing}
                 title="Close"
               >
                 <X size={18} />
@@ -997,11 +1019,17 @@ export const App: React.FC = () => {
             <div className="modal-body">
               <div className="muted">
                 Current: v{snapshot.app_version} → Latest: v
-                {updateInfo.latest_version} (Run the new installer to upgrade in
-                place; all hosts and passwords are preserved.)
+                {updateInfo.latest_version}
+                <p>
+                  SSH Keeper will verify the update, install it and restart.
+                  Saved hosts and passwords will be preserved.
+                </p>
               </div>
               {updateInfo.notes && (
                 <pre className="release-notes">{updateInfo.notes}</pre>
+              )}
+              {updateError && (
+                <div role="alert" className="alert error">{updateError}</div>
               )}
               <div className="modal-footer">
                 <button
@@ -1009,6 +1037,7 @@ export const App: React.FC = () => {
                   className="btn secondary"
                   onClick={() =>
                     void api.openExternalUrl(updateInfo.release_url)
+                      .catch((err) => setUpdateError(String(err)))
                   }
                 >
                   Release Page
@@ -1016,11 +1045,10 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="btn primary"
-                  onClick={() =>
-                    void api.openExternalUrl(updateInfo.download_url)
-                  }
+                  disabled={installing}
+                  onClick={handleInstallUpdate}
                 >
-                  <ExternalLink size={14} /> Download Installer
+                  {installing ? "Updating…" : "Update & Restart"}
                 </button>
               </div>
             </div>

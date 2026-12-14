@@ -62,7 +62,7 @@ jobs:
 
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop
-        run: npm install
+        run: npm ci
 
       - name: Build Tauri desktop app
         working-directory: apps/desktop
@@ -81,6 +81,8 @@ jobs:
             [ -n "$MSI_FILE" ] && cp "$MSI_FILE" "release-assets/ssh-keeper-gui-${LABEL}.msi"
           elif [ "${{ matrix.platform }}" = "macos-latest" ]; then
             cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
+            COPYFILE_DISABLE=1 tar -czf "release-assets/ssh-keeper-gui-${LABEL}.app.tar.gz" \
+              -C apps/desktop/src-tauri/target/release/bundle/macos "SSH Keeper.app"
             DMG_FILE=$(find apps/desktop/src-tauri/target/release/bundle/dmg -type f -name "*.dmg" | head -n 1)
             [ -n "$DMG_FILE" ] && cp "$DMG_FILE" "release-assets/ssh-keeper-gui-${LABEL}.dmg"
           else
@@ -103,41 +105,49 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Check signing mode
+        id: signing
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          echo "enabled=$HAS_KEY" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_KEY" != true ]; then
+            echo "Local signing required. Download the three build artifacts and sign before publishing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned Tauri signing CLI
+        working-directory: apps/desktop
+        run: npm ci --ignore-scripts
+
+      - name: Test update manifest with a temporary key
+        run: node --test .github/scripts/sign-updates.test.mjs
+
       - name: Download all platform assets
         uses: actions/download-artifact@v4
         with:
           path: all-assets
           merge-multiple: true
 
-      - name: Generate latest.json manifest
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
-          cat > all-assets/latest.json <<EOF
-          {
-            "version": "${VERSION}",
-            "release_url": "https://github.com/${{ github.repository }}/releases/tag/${TAG}",
-            "notes": "SSH Keeper ${TAG} — Cross-platform SSH password manager & keepalive helper for VS Code Remote-SSH.",
-            "downloads": {
-              "windows": "${BASE_URL}/ssh-keeper-gui-windows-x64-setup.exe",
-              "macos": "${BASE_URL}/ssh-keeper-gui-macos-arm64.dmg",
-              "linux": "${BASE_URL}/ssh-keeper-gui-linux-x64.AppImage"
-            }
-          }
-          EOF
-          cat all-assets/latest.json
+      - name: Sign updates and generate latest.json
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node .github/scripts/sign-updates.mjs
 
       - name: List release assets
+        if: steps.signing.outputs.enabled == 'true'
         run: ls -lh all-assets/
 
       - name: Create GitHub Release
+        if: steps.signing.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release delete "$TAG" -y --repo "${{ github.repository }}" 2>/dev/null || true
           gh release create "$TAG" all-assets/* \
             --repo "${{ github.repository }}" \
             --title "SSH Keeper $TAG" \

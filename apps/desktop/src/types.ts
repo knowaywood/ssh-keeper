@@ -60,7 +60,6 @@ export interface DashboardSnapshot {
 export interface UpdateInfo {
   latest_version: string;
   release_url: string;
-  download_url: string;
   notes: string;
   has_update: boolean;
 }

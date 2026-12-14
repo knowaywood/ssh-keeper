@@ -446,7 +446,6 @@ pub fn reveal_host_password(alias: String) -> Result<String, String> {
 pub struct UpdateInfoView {
     pub latest_version: String,
     pub release_url: String,
-    pub download_url: String,
     pub notes: String,
     pub has_update: bool,
 }
@@ -454,110 +453,85 @@ pub struct UpdateInfoView {
 #[derive(Debug, Deserialize)]
 struct LatestManifest {
     version: String,
-    release_url: String,
     #[serde(default)]
     notes: String,
-    #[serde(default)]
-    downloads: LatestDownloads,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct LatestDownloads {
-    windows: Option<String>,
-    macos: Option<String>,
-    linux: Option<String>,
-}
+const RELEASES: &str = "https://github.com/knowaywood/ssh-keeper/releases";
 
-const LATEST_MANIFEST_URL: &str =
-    "https://github.com/knowaywood/ssh-keeper/releases/latest/download/latest.json";
-
+// The v0.1.1 manifest predates signed updater packages. It must still be
+// readable while the first signed release is being rolled out.
 #[tauri::command]
 pub async fn check_for_updates() -> Result<UpdateInfoView, String> {
-    tauri::async_runtime::spawn_blocking(check_for_updates_blocking)
-        .await
-        .map_err(|e| format!("Update check task failed: {e}"))?
-}
-
-fn check_for_updates_blocking() -> Result<UpdateInfoView, String> {
-    let current_version = env!("CARGO_PKG_VERSION");
-    let client = reqwest::blocking::Client::builder()
+    let current = env!("CARGO_PKG_VERSION");
+    let manifest: LatestManifest = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("ssh-keeper/{current_version}"))
+        .https_only(true)
+        .user_agent(format!("ssh-keeper/{current}"))
         .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
-
-    let resp = client
-        .get(LATEST_MANIFEST_URL)
+        .map_err(map_err)?
+        .get(format!("{RELEASES}/latest/download/latest.json"))
         .send()
-        .map_err(|e| format!("Network error while checking updates: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Update check failed (HTTP {})",
-            resp.status().as_u16()
-        ));
-    }
-
-    let manifest: LatestManifest = resp
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(map_err)?
         .json()
-        .map_err(|e| format!("Invalid update manifest format: {e}"))?;
-
-    let latest_version = manifest.version.trim().trim_start_matches('v').to_string();
-    let has_update = compare_semver(&latest_version, current_version) > 0;
-
-    let os_download = {
-        #[cfg(target_os = "windows")]
-        {
-            manifest.downloads.windows
-        }
-        #[cfg(target_os = "macos")]
-        {
-            manifest.downloads.macos
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            manifest.downloads.linux
-        }
-    };
-
-    let download_url = os_download.unwrap_or_else(|| manifest.release_url.clone());
-
+        .await
+        .map_err(map_err)?;
+    let latest =
+        semver::Version::parse(manifest.version.trim().trim_start_matches('v')).map_err(map_err)?;
     Ok(UpdateInfoView {
-        latest_version,
-        release_url: manifest.release_url,
-        download_url,
+        latest_version: latest.to_string(),
+        release_url: format!("{RELEASES}/tag/v{latest}"),
         notes: manifest.notes,
-        has_update,
+        has_update: latest > semver::Version::parse(current).map_err(map_err)?,
     })
 }
 
-fn compare_semver(a: &str, b: &str) -> i32 {
-    let parse = |s: &str| -> Vec<u32> {
-        s.split('.')
-            .map(|p| p.parse::<u32>().unwrap_or(0))
-            .collect()
-    };
-    let pa = parse(a);
-    let pb = parse(b);
-    let len = pa.len().max(pb.len());
-    for i in 0..len {
-        let da = pa.get(i).copied().unwrap_or(0);
-        let db = pb.get(i).copied().unwrap_or(0);
-        if da > db {
-            return 1;
-        }
-        if da < db {
-            return -1;
-        }
+#[tauri::command]
+pub async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
+    use std::time::Duration;
+    use tauri_plugin_updater::UpdaterExt;
+
+    // Recheck the configured endpoint. The webview only supplies the version
+    // the user confirmed, never an installer URL or verification key.
+    let mut update = app
+        .updater_builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(map_err)?
+        .check()
+        .await
+        .map_err(map_err)?
+        .ok_or("No newer release is available")?;
+    if update.version != version {
+        return Err("The release changed. Check for updates again.".into());
     }
-    0
+    if !update
+        .download_url
+        .as_str()
+        .starts_with(&format!("{RELEASES}/download/v{version}/"))
+    {
+        return Err("Unexpected update download location".into());
+    }
+    update.timeout = Some(Duration::from_secs(300));
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(map_err)?;
+    // Windows installers exit and relaunch the app themselves.
+    #[cfg(windows)]
+    return Ok(());
+    #[cfg(not(windows))]
+    app.restart()
 }
 
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only http/https URLs are supported".into());
-    }
+    let version = url
+        .strip_prefix(&format!("{RELEASES}/tag/v"))
+        .ok_or("Invalid release page")?;
+    semver::Version::parse(version).map_err(map_err)?;
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("cmd")
