@@ -312,12 +312,14 @@ fn handle_host(store: &ConfigStore, action: HostCommands) -> Result<()> {
                 "{:<18} {:<28} {:<10} {:<12}",
                 "ALIAS", "TARGET", "PASSWORD", "KEEPALIVE"
             );
+            let mut lookup = vault.presence_lookup();
             for h in &state.hosts {
                 let key = h.credential_key();
-                let has_pw = if vault.has_password(&key) {
-                    "saved"
-                } else {
-                    "none"
+                let has_pw = match lookup(&key) {
+                    Err(_) => "vault error",
+                    Ok(false) => "none",
+                    Ok(true) if ssh_keeper_core::auth::AuthGate::paused(store,&key)? => "paused",
+                    Ok(true) => "saved",
                 };
                 let ka = h.effective_keepalive(&state.settings.default_keepalive);
                 let ka_str = if ka.enabled {
@@ -353,9 +355,6 @@ fn handle_host(store: &ConfigStore, action: HostCommands) -> Result<()> {
                 .find_host_by_alias(&alias)?
                 .ok_or_else(|| anyhow!("Host alias not found: {alias}"))?;
             let key = host.credential_key();
-            if !vault.has_password(&key) {
-                return Err(anyhow!("No password saved for host {alias}"));
-            }
             verify_os_user(&format!(
                 "Verify your system account to view the password for {alias} ({key})"
             ))?;
@@ -369,14 +368,13 @@ fn handle_host(store: &ConfigStore, action: HostCommands) -> Result<()> {
             let removed = store
                 .remove_host(&alias)?
                 .ok_or_else(|| anyhow!("Host alias not found: {alias}"))?;
-            let _ = vault.delete_password(&removed.credential_key());
             if !no_sync {
                 if let Ok(cfg_path) = default_ssh_config_path() {
                     let latest = store.load()?;
                     sync_ssh_config(&cfg_path, &latest.hosts, &latest.settings.default_keepalive)?;
                 }
             }
-            println!("Removed host and stored password: {}", removed.alias);
+            println!("Removed host (shared credentials retained): {}", removed.alias);
             Ok(())
         }
     }

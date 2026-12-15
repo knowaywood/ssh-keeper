@@ -4,16 +4,18 @@ A cross-platform (Windows / macOS / Linux) SSH password manager and keepalive he
 
 ## Features
 
-- **Seamless VS Code Remote-SSH Auto-Fill & Auto-Record**
-  - Automatically fills stored SSH passwords via OpenSSH `SSH_ASKPASS` — zero prompts on repeat connections or reconnects.
-  - When connecting to a new host in VS Code, delegates to VS Code's native top-bar password prompt and automatically saves the entered password encrypted.
-  - Supports `ProxyJump` bastion hosts with per-host credential keys.
+- **VS Code Remote-SSH Auto-Fill**
+  - Only standard password prompts for a matching managed host or jump host can use a saved password. OTP, private key and ambiguous prompts stay manual.
+  - With automatic recording enabled, a direct OpenSSH connection can add a new host and password after a matching password authentication result. Replacing a paused password requires explicit confirmation after a successful password retry. Pending responses use per-session encryption.
+  - Recording requests verbose OpenSSH diagnostics on eligible direct connections. Unimported aliases that resolve to a different hostname, jump hosts, quiet mode, custom log settings, ambiguous prompts and unsupported diagnostic formats may require manual saving. Disable automatic recording in Settings to save only via the host editor or CLI.
+  - A repeated password request or matching final authentication denial pauses autofill across aliases. After a successful retry, confirm the update to resume or save a password manually. Declining leaves the old credential paused. A saved password can be retried manually once. Cancellation or a rejected correction suppresses further prompts for 30 seconds. Concurrent windows share an in-flight guard that expires after 60 seconds if no authentication result or process exit is observed.
 - **Opt-In SSH Keepalive**
   - Disabled by default; toggle global keepalive with one click or override per host.
+  - Sync keeps the previous SSH config in a sibling file ending in `.ssh-keeper.bak` and uses atomic replacement.
   - Safely syncs a managed block into `~/.ssh/config` (never touching your manual entries) and injects keepalive options on connection.
 - **Secure Credential Storage & OS-Verified Reveal**
   - Stores passwords in the OS native credential store (Windows Credential Manager / macOS Keychain / Linux Keyring) with AES-256-GCM encrypted file fallback.
-  - Viewing a saved password in the GUI or CLI requires OS account verification (Windows Hello / CredUI, macOS login password, Linux Polkit / sudo), while automated VS Code connections remain completely prompt-free.
+  - Viewing a saved password in the GUI or CLI requires OS account verification (Windows Hello / CredUI, macOS login password, Linux Polkit / sudo).
 - **Auto-Import `~/.ssh/config` & Quick Launch**
   - Automatically reads existing hosts from `~/.ssh/config` on first launch.
   - One-click **VS Code**, **Terminal**, and **TCP Ping** per host, plus signed in-app updates from GitHub Releases.
@@ -37,6 +39,16 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
+
+## Tray mode
+
+In **Keepalive & Security**, enable **Minimize or close to the system tray** and save. It defaults to on for Windows and off for Linux and macOS. Minimizing releases the WebView unless a host editor, unsaved settings or an update needs the window. Closing discards unsaved edits. The next time you open SSH Keeper it reloads your saved hosts.
+
+On Windows the idle tray runs in a separate process mode with a native icon and a blocking message loop. Closing the last window in tray mode exits the desktop process, releasing WebView2. Opening the tray starts a fresh desktop process. If native tray creation fails, SSH Keeper falls back to the Tauri tray. Silent update checks reuse successful release metadata for one hour across launches. Manual checks always contact the release endpoint.
+
+Double-click the Windows tray icon, select **Open SSH Keeper** in the tray menu, or launch the app again to restore it. Select **Quit** to exit completely. VS Code uses the separate SSH proxy and can connect even when the desktop app is closed.
+
+**Start in the system tray at login** is optional, applies immediately and defaults to off. The desktop executable also accepts `--tray` to start without opening a window.
 
 ## Updating the desktop app
 

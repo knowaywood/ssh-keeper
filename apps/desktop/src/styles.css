@@ -344,6 +344,8 @@ body,
 }
 
 .host-card {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 58px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -749,3 +751,5 @@ body,
   border: 1px solid var(--toast-err-border);
   color: var(--toast-err-text);
 }
+
+.tag-error { background: var(--alert-err-bg); color: var(--alert-err-text); }

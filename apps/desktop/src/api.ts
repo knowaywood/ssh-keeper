@@ -19,7 +19,7 @@ export const isTauriRuntime = (): boolean =>
 
 // In-memory demo state for browser preview (`npm run dev` outside Tauri).
 let mockState: DashboardSnapshot = {
-  app_version: "0.1.4",
+  app_version: "0.1.5",
   config_dir: "~/.config/ssh-keeper (Preview Mode)",
   settings: {
     default_keepalive: {
@@ -32,6 +32,7 @@ let mockState: DashboardSnapshot = {
     auto_record_passwords: true,
     vault_backend: "auto",
     theme: "system",
+    tray_mode: false,
   },
   hosts: [
     {
@@ -46,6 +47,7 @@ let mockState: DashboardSnapshot = {
         updated_at: new Date().toISOString(),
       },
       has_password: true,
+      credential_status: "saved",
       credential_key: "alice@10.0.0.8:22",
       effective_keepalive: {
         enabled: false,
@@ -65,6 +67,14 @@ let mockState: DashboardSnapshot = {
 };
 
 export const api = {
+  async trayStartup(enabled?: boolean): Promise<boolean> {
+    return invoke<boolean>("tray_startup", { enabled });
+  },
+
+  async releaseMinimized(): Promise<void> {
+    return invoke<void>("release_minimized");
+  },
+
   async getDashboard(): Promise<DashboardSnapshot> {
     if (isTauriRuntime()) {
       return invoke<DashboardSnapshot>("get_dashboard");
@@ -82,7 +92,7 @@ export const api = {
     const hasPw = req.clear_password
       ? false
       : Boolean(req.password && req.password.length > 0) || existingPw;
-    const item = {
+    const item: DashboardSnapshot["hosts"][number] = {
       profile: {
         alias: req.alias,
         hostname: req.hostname,
@@ -97,6 +107,7 @@ export const api = {
         updated_at: now,
       },
       has_password: hasPw,
+      credential_status: hasPw ? "saved" : "missing",
       credential_key: `${req.user}@${req.hostname}:${req.port || 22}`,
       effective_keepalive: req.keepalive ?? mockState.settings.default_keepalive,
     };
@@ -197,9 +208,9 @@ export const api = {
     return invoke<void>("install_update", { version });
   },
 
-  async checkForUpdates(): Promise<UpdateInfo> {
+  async checkForUpdates(silent = false): Promise<UpdateInfo> {
     if (isTauriRuntime()) {
-      return invoke<UpdateInfo>("check_for_updates");
+      return invoke<UpdateInfo>("check_for_updates", { silent });
     }
     return {
       latest_version: mockState.app_version,

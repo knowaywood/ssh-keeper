@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod launcher;
 pub mod model;
 pub mod os_auth;

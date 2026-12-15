@@ -48,6 +48,8 @@ interface Toast {
 export const App: React.FC = () => {
   const [tab, setTab] = useState<Tab>("hosts");
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
+  const [startup, setStartup] = useState<boolean | null>(null);
+  const [changingStartup, setChangingStartup] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
@@ -92,28 +94,53 @@ export const App: React.FC = () => {
     void refresh().then(() => {
       // Silent update check once on startup via GitHub CDN latest.json
       void api
-        .checkForUpdates()
+        .checkForUpdates(true)
         .then((info) => {
           if (info.has_update) setUpdateInfo(info);
         })
         .catch(() => {})
         .finally(() => setCheckingUpdate(false));
     });
-    const handleFocus = () => {
-      void refresh();
-    };
-    const handleVisibility = () => {
+    if (isTauriRuntime()) {
+      void api.trayStartup().then(setStartup).catch(() => setStartup(null));
+    }
+  }, []);
+
+  const dirtySettings = useMemo(
+    () => JSON.stringify(settingsDraft) !== JSON.stringify(snapshot?.settings ?? null),
+    [settingsDraft, snapshot?.settings],
+  );
+
+  useEffect(() => {
+    if (loading || dirtySettings || savingSettings || modalOpen || installing) return;
+    let timer: number | undefined;
+    const onReturn = () => {
+      window.clearTimeout(timer);
       if (document.visibilityState === "visible") {
-        void refresh();
+        // Restoring one window often delivers both visibilitychange and focus.
+        timer = window.setTimeout(() => void refresh(), 150);
       }
     };
-    window.addEventListener("focus", handleFocus);
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      window.removeEventListener("focus", handleFocus);
-      document.removeEventListener("visibilitychange", handleVisibility);
+    const onLeave = () => {
+      window.clearTimeout(timer);
+      if (snapshot?.settings.tray_mode && isTauriRuntime()) {
+        // The native command checks IsMinimized again after the transition.
+        timer = window.setTimeout(() => {
+          void api.releaseMinimized().catch((err) => showToast("err", String(err)));
+        }, 200);
+      }
     };
-  }, []);
+    const onVisibility = () => (document.hidden ? onLeave() : onReturn());
+    window.addEventListener("focus", onReturn);
+    window.addEventListener("blur", onLeave);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", onReturn);
+      window.removeEventListener("blur", onLeave);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [loading, dirtySettings, savingSettings, modalOpen, installing, snapshot?.settings.tray_mode]);
 
   useEffect(() => {
     const mode: ThemeMode = snapshot?.settings.theme ?? "system";
@@ -129,6 +156,17 @@ export const App: React.FC = () => {
       return () => mql.removeEventListener("change", apply);
     }
   }, [snapshot?.settings.theme]);
+
+  useEffect(() => {
+    const hide = () => setRevealed(null);
+    const onVisibility = () => { if (document.hidden) hide(); };
+    window.addEventListener("blur", hide);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", hide);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     if (!revealed) return;
@@ -165,7 +203,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteHost = async (alias: string) => {
-    if (!window.confirm(`Delete host "${alias}" and its stored password?`)) return;
+    if (!window.confirm(`Delete host "${alias}"? Its password is removed only if no other alias uses it.`)) return;
     try {
       const next = await api.deleteHost(alias);
       setSnapshot(next);
@@ -382,7 +420,11 @@ export const App: React.FC = () => {
   };
 
   if (loading || !snapshot || !settingsDraft) {
-    return <div className="loading-screen">Loading SSH Keeper...</div>;
+    if (loading) return <div className="loading-screen">Loading SSH Keeper...</div>;
+    return <div className="loading-screen" role="alert">
+      {toast?.text ?? "Could not load the configuration."}
+      <button className="btn secondary" onClick={refresh}>Retry</button>
+    </div>;
   }
 
   return (
@@ -431,7 +473,7 @@ export const App: React.FC = () => {
           <p className="vscode-desc">
             {snapshot.vscode.is_bound
               ? "VS Code Remote-SSH is connected via SSH Keeper for automatic password fill and keepalive."
-              : "Enable to let VS Code Remote-SSH auto-fill saved passwords and record new ones."}
+              : "Enable to let VS Code Remote-SSH auto-fill saved passwords."}
           </p>
           <button
             className={`btn full ${
@@ -596,11 +638,17 @@ export const App: React.FC = () => {
                           <span className="host-alias">{h.alias}</span>
                           <span
                             className={`tag ${
-                              item.has_password ? "tag-green" : "tag-gray"
+                              item.credential_status === "saved" ? "tag-green" : item.credential_status === "missing" ? "tag-gray" : "tag-error"
                             }`}
                           >
                             <KeyRound size={12} />
-                            {item.has_password ? "Saved" : "No Password"}
+                            {({
+                              saved: "Saved · Unverified",
+                              paused: "Autofill paused",
+                              missing: "No Password",
+                              vault_error: "Vault unavailable",
+                              status_error: "Cannot read autofill status",
+                            })[item.credential_status]}
                           </span>
                           <span
                             className={`tag ${
@@ -621,6 +669,9 @@ export const App: React.FC = () => {
                           )}
                         </div>
                         <div className="host-target">{item.credential_key}</div>
+                        {item.credential_status === "vault_error" && (
+                          <p className="muted">Unlock the system keyring or restore the matching vault.key and vault.enc from backup, then refresh.</p>
+                        )}
                         {(h.notes || h.remote_path) && (
                           <div className="host-meta">
                             {h.notes && <span>{h.notes}</span>}
@@ -632,6 +683,12 @@ export const App: React.FC = () => {
                       </div>
 
                       <div className="host-actions">
+                        {item.credential_status === "paused" && (
+                          <button className="btn secondary sm" onClick={() => {
+                            setEditingHost(item);
+                            setModalOpen(true);
+                          }}>Update password</button>
+                        )}
                         <button
                           className="btn primary sm"
                           onClick={() => handleOpenVscode(h.alias)}
@@ -698,9 +755,57 @@ export const App: React.FC = () => {
               </div>
             </header>
 
+            {isTauriRuntime() && (
+              <div className="card">
+                <h3>Startup</h3>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={startup === true}
+                    disabled={startup === null || changingStartup}
+                    onChange={async (event) => {
+                      setChangingStartup(true);
+                      try {
+                        setStartup(await api.trayStartup(event.target.checked));
+                      } catch (err) {
+                        showToast("err", String(err));
+                      } finally {
+                        setChangingStartup(false);
+                      }
+                    }}
+                  />
+                  Start in the system tray at login
+                </label>
+                <p className="muted">
+                  {startup === null
+                    ? "Startup settings unavailable."
+                    : "Changes apply immediately. Use the tray menu to open SSH Keeper or quit."}
+                </p>
+              </div>
+            )}
+
             <form className="settings-form" onSubmit={handleSaveSettings}>
               <div className="card">
                 <h3>Appearance</h3>
+                {isTauriRuntime() && (
+                  <>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={settingsDraft.tray_mode}
+                        onChange={(e) => setSettingsDraft({
+                          ...settingsDraft, tray_mode: e.target.checked,
+                        })}
+                      />
+                      Minimize or close to the system tray
+                    </label>
+                    <p className="muted">
+                      Releases the window to save memory. Minimized editors and
+                      unsaved settings stay open. Reopen from the tray or launch
+                      SSH Keeper again.
+                    </p>
+                  </>
+                )}
                 <div className="form-grid">
                   <label className="field">
                     <span>Theme</span>
@@ -840,21 +945,13 @@ export const App: React.FC = () => {
                 <h3>Password Vault & Authentication</h3>
 
                 <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={settingsDraft.auto_record_passwords}
-                    onChange={(e) =>
-                      setSettingsDraft({
-                        ...settingsDraft,
-                        auto_record_passwords: e.target.checked,
-                      })
-                    }
-                  />
-                  <span>
-                    Automatically save passwords entered via VS Code for new
-                    hosts
-                  </span>
+                  <input type="checkbox" checked={settingsDraft.auto_record_passwords}
+                    onChange={(e) => setSettingsDraft({
+                      ...settingsDraft, auto_record_passwords: e.target.checked,
+                    })} />
+                  <span>Save new hosts and passwords after successful direct SSH password authentication</span>
                 </label>
+                <p className="muted">After a successful retry, SSH Keeper asks before updating an existing password. You can also update paused passwords in the host editor.</p>
 
                 <label className="checkbox-row">
                   <input

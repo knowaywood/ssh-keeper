@@ -40,7 +40,7 @@ pub fn prompt_yes_no(title: &str, message: &str) -> Result<bool> {
     #[cfg(target_os = "macos")]
     {
         let script = format!(
-            "button returned of (display dialog \"{}\" with title \"{}\" buttons {{\"No\", \"Yes\"}} default button \"Yes\")",
+            "button returned of (display dialog \"{}\" with title \"{}\" buttons {{\"No\", \"Yes\"}} default button \"No\")",
             escape_applescript(message),
             escape_applescript(title)
         );
@@ -57,7 +57,7 @@ pub fn prompt_yes_no(title: &str, message: &str) -> Result<bool> {
     {
         let ps = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
-             $r = [System.Windows.Forms.MessageBox]::Show('{}', '{}', 'YesNo', 'Question'); \
+             $r = [System.Windows.Forms.MessageBox]::Show('{}', '{}', 'YesNo', 'Question', 'Button2'); \
              if ($r -eq 'Yes') {{ Write-Output 'yes' }} else {{ Write-Output 'no' }}",
             escape_powershell(message),
             escape_powershell(title)
@@ -78,13 +78,20 @@ pub fn prompt_yes_no(title: &str, message: &str) -> Result<bool> {
     {
         if has_display() {
             if let Ok(status) = Command::new("zenity")
-                .args(["--question", "--title", title, "--text", message])
+                .args([
+                    "--question",
+                    "--default-cancel",
+                    "--title",
+                    title,
+                    "--text",
+                    message,
+                ])
                 .status()
             {
                 return Ok(status.success());
             }
             if let Ok(status) = Command::new("kdialog")
-                .args(["--title", title, "--yesno", message])
+                .args(["--title", title, "--defaultno", "--yesno", message])
                 .status()
             {
                 return Ok(status.success());

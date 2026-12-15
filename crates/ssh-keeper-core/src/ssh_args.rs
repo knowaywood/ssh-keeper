@@ -21,6 +21,7 @@ pub struct ParsedSshArgs {
     pub user: Option<String>,
     /// Extracted port (from `-p` or `ssh://...:port`).
     pub port: Option<u16>,
+    pub proxy_jump: Option<String>,
     /// Whether caller already passed `ServerAliveInterval`.
     pub has_server_alive_interval: bool,
     /// Whether caller already passed `ServerAliveCountMax`.
@@ -38,6 +39,7 @@ pub fn parse_ssh_args(args: &[String]) -> ParsedSshArgs {
         host: None,
         user: None,
         port: None,
+        proxy_jump: None,
         has_server_alive_interval: false,
         has_server_alive_count_max: false,
         has_tcp_keep_alive: false,
@@ -72,6 +74,7 @@ pub fn parse_ssh_args(args: &[String]) -> ParsedSshArgs {
 
                     if let Some(val) = opt_val {
                         match flag {
+                            'J' => parsed.proxy_jump = Some(val),
                             'l' => parsed.user = Some(val),
                             'p' => {
                                 if let Ok(p) = val.parse::<u16>() {
@@ -98,12 +101,12 @@ pub fn parse_ssh_args(args: &[String]) -> ParsedSshArgs {
 }
 
 fn inspect_o_option(parsed: &mut ParsedSshArgs, val: &str) {
-    let key = val
-        .split(['=', ' ', '\t'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match key.as_str() {
+    let (key, value) = val.trim().split_once(['=', ' ', '\t']).unwrap_or((val, ""));
+    let value = value.trim().trim_start_matches('=').trim();
+    match key.to_ascii_lowercase().as_str() {
+        "user" if parsed.user.is_none() => parsed.user = Some(value.into()),
+        "port" if parsed.port.is_none() => parsed.port = value.parse().ok(),
+        "proxyjump" if parsed.proxy_jump.is_none() => parsed.proxy_jump = Some(value.into()),
         "serveraliveinterval" => parsed.has_server_alive_interval = true,
         "serveralivecountmax" => parsed.has_server_alive_count_max = true,
         "tcpkeepalive" => parsed.has_tcp_keep_alive = true,
@@ -174,7 +177,11 @@ pub fn inject_keepalive_args(
         extra.push("-o".to_string());
         extra.push(format!(
             "TCPKeepAlive={}",
-            if keepalive.tcp_keep_alive { "yes" } else { "no" }
+            if keepalive.tcp_keep_alive {
+                "yes"
+            } else {
+                "no"
+            }
         ));
     }
 
@@ -253,8 +260,6 @@ mod tests {
         assert!(!injected
             .iter()
             .any(|a| a.starts_with("ServerAliveInterval=60")));
-        assert!(injected
-            .iter()
-            .any(|a| a == "ServerAliveCountMax=3"));
+        assert!(injected.iter().any(|a| a == "ServerAliveCountMax=3"));
     }
 }

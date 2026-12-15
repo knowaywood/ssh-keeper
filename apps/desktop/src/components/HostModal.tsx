@@ -22,6 +22,11 @@ export const HostModal: React.FC<HostModalProps> = ({
   const [user, setUser] = useState(initial?.profile.user ?? "root");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  React.useEffect(() => {
+    const hide = () => setShowPassword(false);
+    window.addEventListener("blur", hide);
+    return () => window.removeEventListener("blur", hide);
+  }, []);
   const [clearPassword, setClearPassword] = useState(false);
   const [remotePath, setRemotePath] = useState(initial?.profile.remote_path ?? "");
   const [proxyJump, setProxyJump] = useState(initial?.profile.proxy_jump ?? "");
@@ -144,6 +149,10 @@ export const HostModal: React.FC<HostModalProps> = ({
             </label>
           </div>
 
+          {initial?.credential_status === "paused" && (
+            <p role="alert">SSH denied authentication or asked again. Check the user, host and port. Save a password to resume autofill. Leaving it empty keeps autofill paused.</p>
+          )}
+          <p className="muted">Password changes apply to all aliases with the same user, host and port.</p>
           <label className="field">
             <span>
               SSH Password{" "}
@@ -154,6 +163,7 @@ export const HostModal: React.FC<HostModalProps> = ({
             <div className="password-input">
               <input
                 type={showPassword ? "text" : "password"}
+                autoFocus={initial?.credential_status === "paused"}
                 disabled={clearPassword}
                 placeholder={
                   initial?.has_password

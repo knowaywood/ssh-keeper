@@ -1,19 +1,39 @@
 mod commands;
+mod tray;
+#[cfg(windows)]
+mod windows_tray;
 
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::args_os().any(|arg| arg == "--tray") {
+        match windows_tray::run() {
+            Ok(()) => return,
+            Err(err) => eprintln!("Native tray unavailable, using Tauri: {err}"),
+        }
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|arg| arg == "--tray") {
+                tray::restore(app);
             }
         }))
+        .manage(tray::Installing::default())
+        .plugin(tauri_plugin_autostart::Builder::new().arg("--tray").build())
+        .setup(tray::setup)
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if tray::installing(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            tray::release_minimized,
+            tray::tray_startup,
             commands::get_dashboard,
             commands::save_host,
             commands::delete_host,
@@ -29,6 +49,22 @@ pub fn run() {
             commands::install_update,
             commands::open_external_url,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SSH Keeper desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building SSH Keeper desktop application")
+        .run(|app, event| match event {
+            // Closing the last window drops the WebView. Explicit Quit and
+            // updater restarts have an exit code and must always go through.
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } if tray::keep_running(app) => {
+                #[cfg(windows)]
+                if app.state::<windows_tray::Foreground>().handoff().is_ok() {
+                    return;
+                }
+                api.prevent_exit();
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => tray::restore(app),
+            _ => {}
+        });
 }

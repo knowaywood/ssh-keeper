@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -78,26 +79,59 @@ pub fn sync_ssh_config(
         }
     }
 
-    let existing = if config_path.exists() {
-        fs::read_to_string(config_path)
-            .with_context(|| format!("failed to read {}", config_path.display()))?
+    // Resolve a user-managed symlink without replacing the link itself.
+    let path = if config_path.is_symlink() {
+        fs::canonicalize(config_path).context("Cannot resolve SSH config symlink")?
+    } else {
+        config_path.to_path_buf()
+    };
+    let parent = path.parent().context("Invalid SSH config path")?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(parent.join(".ssh-keeper-sync.lock"))?;
+    lock.lock()?;
+    let exists = path.try_exists()?;
+    let existing = if exists {
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?
     } else {
         String::new()
     };
-
+    let start = existing.find(BLOCK_START);
+    let end = existing.find(BLOCK_END);
+    anyhow::ensure!(
+        (start.is_none() && end.is_none())
+            || (start < end
+                && start.is_some()
+                && start == existing.rfind(BLOCK_START)
+                && end == existing.rfind(BLOCK_END)),
+        "SSH Keeper markers are incomplete or duplicated. Check the SSH config before syncing."
+    );
     let block = render_managed_block(hosts, defaults);
     let updated = replace_or_append_block(&existing, &block);
-
-    fs::write(config_path, updated)
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    if updated == existing {
+        return Ok(());
     }
-
-    Ok(())
+    let replace = |dest: &Path, content: &str| -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dest)
+            .with_context(|| format!("failed to replace {}", dest.display()))?;
+        Ok(())
+    };
+    if exists {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".ssh-keeper.bak");
+        replace(Path::new(&backup), &existing)?;
+        anyhow::ensure!(
+            fs::read_to_string(&path)? == existing,
+            "SSH config was edited during sync. Please retry."
+        );
+    }
+    replace(&path, &updated)
 }
 
 fn replace_or_append_block(existing: &str, new_block: &str) -> String {
@@ -285,6 +319,21 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn sync_backs_up_and_preserves_a_damaged_config() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config");
+        let orig = "Host example\n    User test\n";
+        fs::write(&path, orig).unwrap();
+        sync_ssh_config(&path, &[], &KeepaliveConfig::default()).unwrap();
+        let backup = dir.path().join("config.ssh-keeper.bak");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), orig);
+        fs::write(&path, BLOCK_START).unwrap();
+        assert!(sync_ssh_config(&path, &[], &KeepaliveConfig::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), BLOCK_START);
+        assert_eq!(fs::read_to_string(backup).unwrap(), orig);
+    }
 
     #[test]
     fn sync_preserves_user_entries_and_updates_block() {

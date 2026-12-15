@@ -110,12 +110,15 @@ pub struct AppSettings {
     /// Whether to automatically accept unknown host keys (`yes`) on first connect.
     #[serde(default)]
     pub auto_accept_host_key: bool,
-    /// Whether to automatically record passwords entered for unknown hosts via wrapper.
-    #[serde(default = "default_true")]
+    /// Record first-use passwords after a matching OpenSSH authentication.
+    #[serde(default = "default_record")]
     pub auto_record_passwords: bool,
     /// Preferred password storage backend.
     #[serde(default)]
     pub vault_backend: VaultBackendMode,
+    /// Release the desktop window on minimize or close, leaving the tray running.
+    #[serde(default = "default_tray_mode")]
+    pub tray_mode: bool,
     /// Desktop UI theme mode (`system`, `light`, or `dark`).
     #[serde(default)]
     pub theme: ThemeMode,
@@ -130,7 +133,11 @@ pub struct AppSettings {
     pub initial_ssh_config_imported: bool,
 }
 
-fn default_true() -> bool {
+fn default_tray_mode() -> bool {
+    cfg!(windows)
+}
+
+fn default_record() -> bool {
     true
 }
 
@@ -141,6 +148,7 @@ impl Default for AppSettings {
             auto_accept_host_key: false,
             auto_record_passwords: true,
             vault_backend: VaultBackendMode::Auto,
+            tray_mode: default_tray_mode(),
             theme: ThemeMode::System,
             previous_vscode_ssh_path: None,
             system_ssh_path: None,

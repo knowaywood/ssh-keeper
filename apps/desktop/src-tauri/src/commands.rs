@@ -20,6 +20,7 @@ use ssh_keeper_core::{
 pub struct HostView {
     pub profile: HostProfile,
     pub has_password: bool,
+    pub credential_status: &'static str,
     pub credential_key: String,
     pub effective_keepalive: KeepaliveConfig,
 }
@@ -124,10 +125,7 @@ fn ensure_space_free_wrapper(src: &PathBuf, store: &ConfigStore) -> PathBuf {
     if fs::create_dir_all(&target_dir).is_ok() {
         let dest = target_dir.join(bin_name);
         let need_copy = match (fs::metadata(src), fs::metadata(&dest)) {
-            (Ok(s), Ok(d)) => {
-                s.len() != d.len()
-                    || s.modified().ok() > d.modified().ok()
-            }
+            (Ok(s), Ok(d)) => s.len() != d.len() || s.modified().ok() > d.modified().ok(),
             (Ok(_), Err(_)) => true,
             _ => false,
         };
@@ -200,18 +198,28 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
 
     let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
 
+    let mut has_password = vault.presence_lookup();
     let hosts = state
         .hosts
         .into_iter()
         .map(|profile| {
             let key = profile.credential_key();
-            let has_password = vault.has_password(&key);
+            let (has_password, credential_status) = match has_password(&key) {
+                Err(_) => (false, "vault_error"),
+                Ok(false) => (false, "missing"),
+                Ok(true) => match ssh_keeper_core::auth::AuthGate::paused(&store, &key) {
+                    Ok(true) => (true, "paused"),
+                    Ok(false) => (true, "saved"),
+                    Err(_) => (true, "status_error"),
+                },
+            };
             let effective_keepalive = profile
                 .effective_keepalive(&state.settings.default_keepalive)
                 .clone();
             HostView {
                 profile,
                 has_password,
+                credential_status,
                 credential_key: key,
                 effective_keepalive,
             }
@@ -255,10 +263,14 @@ pub fn save_host(req: SaveHostRequest) -> Result<DashboardSnapshot, String> {
     store.upsert_host(profile).map_err(map_err)?;
 
     if req.clear_password {
-        vault.delete_password(&cred_key).map_err(map_err)?;
+        vault
+            .delete_password(&cred_key)
+            .map_err(|err| format!("Host saved, but credential update failed: {err}"))?;
     } else if let Some(pw) = req.password {
         if !pw.is_empty() {
-            vault.set_password(&cred_key, &pw).map_err(map_err)?;
+            vault
+                .set_password(&cred_key, &pw)
+                .map_err(|err| format!("Host saved, but credential update failed: {err}"))?;
         }
     }
 
@@ -276,11 +288,7 @@ pub fn save_host(req: SaveHostRequest) -> Result<DashboardSnapshot, String> {
 #[tauri::command]
 pub fn delete_host(alias: String) -> Result<DashboardSnapshot, String> {
     let store = ConfigStore::default_store().map_err(map_err)?;
-    let state = store.load().map_err(map_err)?;
-    let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
-
-    if let Some(removed) = store.remove_host(&alias).map_err(map_err)? {
-        let _ = vault.delete_password(&removed.credential_key());
+    if store.remove_host(&alias).map_err(map_err)?.is_some() {
         if let Ok(cfg_path) = default_ssh_config_path() {
             let latest = store.load().map_err(map_err)?;
             sync_ssh_config(&cfg_path, &latest.hosts, &latest.settings.default_keepalive)
@@ -426,10 +434,6 @@ pub fn reveal_host_password(alias: String) -> Result<String, String> {
 
     let vault = PasswordVault::new(store, state.settings.vault_backend);
     let key = host.credential_key();
-    if !vault.has_password(&key) {
-        return Err(format!("No password saved for host {alias}"));
-    }
-
     let reason = format!(
         "Verify your system account to view the password for \"{}\" ({})",
         host.alias, key
@@ -450,7 +454,7 @@ pub struct UpdateInfoView {
     pub has_update: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct LatestManifest {
     version: String,
     #[serde(default)]
@@ -459,11 +463,52 @@ struct LatestManifest {
 
 const RELEASES: &str = "https://github.com/knowaywood/ssh-keeper/releases";
 
-// The v0.1.1 manifest predates signed updater packages. It must still be
-// readable while the first signed release is being rolled out.
-#[tauri::command]
-pub async fn check_for_updates() -> Result<UpdateInfoView, String> {
+fn update_info(manifest: LatestManifest) -> Result<UpdateInfoView, String> {
     let current = env!("CARGO_PKG_VERSION");
+    let latest =
+        semver::Version::parse(manifest.version.trim().trim_start_matches('v')).map_err(map_err)?;
+    let info = UpdateInfoView {
+        latest_version: latest.to_string(),
+        release_url: format!("{RELEASES}/tag/v{latest}"),
+        notes: manifest.notes,
+        has_update: latest > semver::Version::parse(current).map_err(map_err)?,
+    };
+    Ok(info)
+}
+
+// Only cache public release metadata. Installation still fetches and verifies
+// the signed update independently of the display cache.
+fn recent_update(path: &std::path::Path) -> Option<UpdateInfoView> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file()
+        || metadata.len() > 256 * 1024
+        || metadata.modified().ok()?.elapsed().ok()?.as_secs() >= 3600
+    {
+        return None;
+    }
+    update_info(serde_json::from_reader(file).ok()?).ok()
+}
+
+fn cache_update(path: &std::path::Path, manifest: &LatestManifest) -> std::io::Result<()> {
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    serde_json::to_writer(&mut tmp, manifest)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(silent: Option<bool>) -> Result<UpdateInfoView, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let cache = ConfigStore::default_store()
+        .ok()
+        .map(|s| s.config_dir().join("update-cache.json"));
+    if silent.unwrap_or(false) {
+        if let Some(info) = cache.as_deref().and_then(recent_update) {
+            return Ok(info);
+        }
+    }
     let manifest: LatestManifest = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .https_only(true)
@@ -478,20 +523,27 @@ pub async fn check_for_updates() -> Result<UpdateInfoView, String> {
         .json()
         .await
         .map_err(map_err)?;
-    let latest =
-        semver::Version::parse(manifest.version.trim().trim_start_matches('v')).map_err(map_err)?;
-    Ok(UpdateInfoView {
-        latest_version: latest.to_string(),
-        release_url: format!("{RELEASES}/tag/v{latest}"),
-        notes: manifest.notes,
-        has_update: latest > semver::Version::parse(current).map_err(map_err)?,
-    })
+    let info = update_info(manifest)?;
+    if let Some(path) = cache {
+        let _ = cache_update(
+            &path,
+            &LatestManifest {
+                version: info.latest_version.clone(),
+                notes: info.notes.clone(),
+            },
+        );
+    }
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
     use std::time::Duration;
     use tauri_plugin_updater::UpdaterExt;
+
+    use tauri::Manager;
+    let installing = app.state::<crate::tray::Installing>();
+    let _guard = installing.begin()?;
 
     // Recheck the configured endpoint. The webview only supplies the version
     // the user confirmed, never an installer URL or verification key.
@@ -555,5 +607,37 @@ pub fn open_external_url(url: String) -> Result<(), String> {
             .spawn()
             .map_err(map_err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod update_cache_tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_recent_manifests_survive_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-cache.json");
+        assert!(recent_update(&path).is_none());
+        fs::write(&path, b"broken").unwrap();
+        assert!(recent_update(&path).is_none());
+        cache_update(
+            &path,
+            &LatestManifest {
+                version: "v999.0.0".into(),
+                notes: "new".into(),
+            },
+        )
+        .unwrap();
+        let info = recent_update(&path).unwrap();
+        assert!(info.has_update);
+        assert_eq!(info.notes, "new");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3601))
+            .unwrap();
+        assert!(recent_update(&path).is_none());
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -11,6 +11,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::auth::AuthGate;
 use crate::model::VaultBackendMode;
 use crate::store::ConfigStore;
 
@@ -36,13 +37,57 @@ pub struct PasswordVault {
     mode: VaultBackendMode,
 }
 
+enum WriteMode {
+    Manual,
+    Insert,
+    Confirmed(u64),
+}
+
 impl PasswordVault {
+    pub(crate) fn replace_paused(&self, key: &str, password: &str, revision: u64) -> Result<()> {
+        self.write_password(key, password, WriteMode::Confirmed(revision))?;
+        Ok(())
+    }
+
     pub fn new(store: ConfigStore, mode: VaultBackendMode) -> Self {
         Self { store, mode }
     }
 
     pub fn set_password(&self, key: &str, password: &str) -> Result<ActiveVaultBackend> {
-        match self.mode {
+        self.write_password(key, password, WriteMode::Manual)?
+            .context("Password was not saved")
+    }
+
+    pub(crate) fn insert_password(&self, key: &str, password: &str) -> Result<bool> {
+        Ok(self
+            .write_password(key, password, WriteMode::Insert)?
+            .is_some())
+    }
+
+    fn write_password(
+        &self,
+        key: &str,
+        password: &str,
+        mode: WriteMode,
+    ) -> Result<Option<ActiveVaultBackend>> {
+        anyhow::ensure!(!password.is_empty(), "Password cannot be empty");
+        let mut gate = AuthGate::acquire(&self.store, key)?;
+        let _lock = self.store.lock("vault.lock")?;
+        match mode {
+            WriteMode::Insert if gate.is_paused() || self.get_password(key)?.is_some() => {
+                return Ok(None)
+            }
+            WriteMode::Confirmed(revision) => {
+                anyhow::ensure!(
+                    gate.is_paused()
+                        && gate.revision() == revision
+                        && self.get_password(key)?.is_some(),
+                    "Saved credential changed during login. Update skipped."
+                );
+            }
+            _ => {}
+        }
+        let backend: Result<ActiveVaultBackend> = match self.mode {
             VaultBackendMode::Keyring => {
                 self.keyring_set(key, password)?;
                 Ok(ActiveVaultBackend::Keyring)
@@ -52,45 +97,92 @@ impl PasswordVault {
                 Ok(ActiveVaultBackend::EncryptedFile)
             }
             VaultBackendMode::Auto => {
-                if self.keyring_set(key, password).is_ok() {
-                    // Verify read-back because some headless Linux keyring daemons fail lazily.
-                    if self.keyring_get(key).ok().flatten().as_deref() == Some(password) {
-                        return Ok(ActiveVaultBackend::Keyring);
+                match self.keyring_get(key) {
+                    Ok(Some(_)) => {
+                        // Never silently shadow a previously readable OS credential.
+                        self.keyring_set(key, password)?;
+                        Ok(ActiveVaultBackend::Keyring)
+                    }
+                    Ok(None)
+                        if !self.load_file_map()?.contains_key(key)
+                            && self.keyring_set(key, password).is_ok()
+                            && self.keyring_get(key)?.as_deref() == Some(password) =>
+                    {
+                        Ok(ActiveVaultBackend::Keyring)
+                    }
+                    Err(err) if !self.load_file_map()?.contains_key(key) => return Err(err),
+                    _ => {
+                        self.file_set(key, password)?;
+                        Ok(ActiveVaultBackend::EncryptedFile)
                     }
                 }
-                self.file_set(key, password)?;
-                Ok(ActiveVaultBackend::EncryptedFile)
             }
-        }
+        };
+        let backend = backend?;
+        gate.changed()?;
+        Ok(Some(backend))
     }
 
     pub fn get_password(&self, key: &str) -> Result<Option<String>> {
         match self.mode {
             VaultBackendMode::Keyring => self.keyring_get(key),
             VaultBackendMode::EncryptedFile => self.file_get(key),
-            VaultBackendMode::Auto => {
-                if let Ok(Some(pw)) = self.keyring_get(key) {
-                    return Ok(Some(pw));
-                }
-                self.file_get(key)
-            }
+            VaultBackendMode::Auto => match self.keyring_get(key) {
+                Ok(Some(pw)) => Ok(Some(pw)),
+                Ok(None) => self.file_get(key),
+                Err(err) => self.file_get(key)?.map(Some).ok_or(err),
+            },
         }
     }
 
     pub fn delete_password(&self, key: &str) -> Result<()> {
+        let mut gate = AuthGate::acquire(&self.store, key)?;
+        let _lock = self.store.lock("vault.lock")?;
         match self.mode {
-            VaultBackendMode::Keyring => self.keyring_delete(key),
-            VaultBackendMode::EncryptedFile => self.file_delete(key),
+            VaultBackendMode::Keyring => self.keyring_delete(key)?,
+            VaultBackendMode::EncryptedFile => self.file_delete(key)?,
             VaultBackendMode::Auto => {
-                let _ = self.keyring_delete(key);
-                let _ = self.file_delete(key);
-                Ok(())
+                // Check readability before deleting either copy.
+                let has_file = self.load_file_map()?.contains_key(key);
+                if self.keyring_get(key)?.is_some() {
+                    self.keyring_delete(key)?;
+                }
+                if has_file {
+                    self.file_delete(key)?;
+                }
             }
         }
+        gate.changed()
     }
 
-    pub fn has_password(&self, key: &str) -> bool {
-        self.get_password(key).ok().flatten().is_some()
+    /// Keep only key names for the lifetime of one dashboard refresh.
+    pub fn presence_lookup(&self) -> impl FnMut(&str) -> Result<bool> + '_ {
+        let mut file_keys = None;
+        let mut checked = BTreeMap::new();
+        move |key| {
+            if let Some(&present) = checked.get(key) {
+                return Ok(present);
+            }
+            let os = match self.mode {
+                VaultBackendMode::EncryptedFile => Ok(None),
+                _ => self.keyring_get(key),
+            };
+            let present = if self.mode == VaultBackendMode::Keyring || matches!(os, Ok(Some(_))) {
+                os?.is_some()
+            } else {
+                let keys = file_keys.get_or_insert_with(|| {
+                    self.load_file_map()
+                        .map(|map| map.into_keys().collect::<BTreeSet<_>>())
+                });
+                if keys.as_ref().map_err(|e| anyhow!("{e}"))?.contains(key) {
+                    true
+                } else {
+                    os?.is_some()
+                }
+            };
+            checked.insert(key.to_owned(), present);
+            Ok(present)
+        }
     }
 
     fn keyring_entry(key: &str) -> Result<keyring::Entry> {
@@ -124,18 +216,23 @@ impl PasswordVault {
     fn load_or_create_file_key(&self) -> Result<[u8; 32]> {
         self.store.ensure_dir()?;
         let key_path = self.store.vault_key_path();
-        if key_path.exists() {
+        if key_path.try_exists()? {
             let raw = fs::read_to_string(&key_path)
                 .with_context(|| format!("failed to read {}", key_path.display()))?;
             let bytes = B64
                 .decode(raw.trim())
                 .context("failed to decode vault key")?;
+            anyhow::ensure!(bytes.len() == 32, "Invalid vault key length");
             let digest = Sha256::digest(&bytes);
             let mut key = [0u8; 32];
             key.copy_from_slice(&digest);
             return Ok(key);
         }
 
+        anyhow::ensure!(
+            !self.store.vault_file_path().try_exists()?,
+            "Missing vault.key. Restore the original key to unlock vault.enc"
+        );
         let mut random_material = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut random_material);
         let encoded = B64.encode(random_material);
@@ -149,18 +246,19 @@ impl PasswordVault {
 
     fn load_file_map(&self) -> Result<BTreeMap<String, String>> {
         let vault_path = self.store.vault_file_path();
-        if !vault_path.exists() {
+        if !vault_path.try_exists()? {
             return Ok(BTreeMap::new());
         }
         let key = self.load_or_create_file_key()?;
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| anyhow!("cipher init error: {e}"))?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("cipher init error: {e}"))?;
 
         let raw = fs::read_to_string(&vault_path)
             .with_context(|| format!("failed to read {}", vault_path.display()))?;
         let payload: EncryptedVaultPayload = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse {}", vault_path.display()))?;
 
+        anyhow::ensure!(payload.version == 1, "Unsupported vault format");
         let nonce_bytes = B64
             .decode(&payload.nonce_b64)
             .context("invalid vault nonce")?;
@@ -182,8 +280,8 @@ impl PasswordVault {
     fn save_file_map(&self, map: &BTreeMap<String, String>) -> Result<()> {
         self.store.ensure_dir()?;
         let key = self.load_or_create_file_key()?;
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| anyhow!("cipher init error: {e}"))?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("cipher init error: {e}"))?;
 
         let plaintext = serde_json::to_vec(map)?;
         let mut nonce_bytes = [0u8; 12];
@@ -238,6 +336,38 @@ fn write_restricted_file(path: &Path, content: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn presence_lookup_reads_once_and_refreshes_on_next_dashboard() {
+        let dir = TempDir::new().unwrap();
+        let vault = PasswordVault::new(
+            ConfigStore::with_dir(dir.path()),
+            VaultBackendMode::EncryptedFile,
+        );
+        vault.set_password("a", "one").unwrap();
+        vault.set_password("b", "two").unwrap();
+        let mut lookup = vault.presence_lookup();
+        assert!(lookup("a").unwrap());
+        vault.delete_password("b").unwrap();
+        assert!(lookup("b").unwrap());
+        assert!(!lookup("missing").unwrap());
+        assert!(!vault.presence_lookup()("b").unwrap());
+    }
+
+    #[test]
+    fn missing_key_does_not_replace_ciphertext_or_report_empty() {
+        let dir = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(dir.path());
+        let vault = PasswordVault::new(store.clone(), VaultBackendMode::EncryptedFile);
+        vault.set_password("a", "one").unwrap();
+        let bytes = fs::read(store.vault_file_path()).unwrap();
+        fs::remove_file(store.vault_key_path()).unwrap();
+        assert!(vault.presence_lookup()("a").is_err());
+        assert!(vault.set_password("a", "two").is_err());
+        assert!(vault.delete_password("a").is_err());
+        assert!(!store.vault_key_path().exists());
+        assert_eq!(fs::read(store.vault_file_path()).unwrap(), bytes);
+    }
 
     #[test]
     fn encrypted_file_vault_roundtrip() {

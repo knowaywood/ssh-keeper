@@ -64,9 +64,21 @@ impl ConfigStore {
         Ok(())
     }
 
+    pub(crate) fn lock(&self, name: &str) -> Result<fs::File> {
+        self.ensure_dir()?;
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.config_dir.join(name))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     pub fn load(&self) -> Result<AppState> {
         let path = self.config_file_path();
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(AppState::default());
         }
         let raw = fs::read_to_string(&path)
@@ -76,7 +88,7 @@ impl ConfigStore {
         Ok(state)
     }
 
-    pub fn save(&self, state: &AppState) -> Result<()> {
+    fn save(&self, state: &AppState) -> Result<()> {
         self.ensure_dir()?;
         let path = self.config_file_path();
         let tmp_path = self.config_dir.join("config.json.tmp");
@@ -89,6 +101,7 @@ impl ConfigStore {
     }
 
     pub fn upsert_host(&self, mut profile: HostProfile) -> Result<HostProfile> {
+        let _lock = self.lock("config.lock")?;
         let mut state = self.load()?;
         let now = Utc::now();
         profile.updated_at = now;
@@ -105,11 +118,59 @@ impl ConfigStore {
         Ok(profile)
     }
 
+    /// Serialize alias checks with manual edits and never replace existing credentials.
+    pub fn record_first_login(&self, profile: HostProfile, password: &str) -> Result<()> {
+        let _lock = self.lock("config.lock")?;
+        let mut state = self.load()?;
+        let key = profile.credential_key();
+        if !state.settings.auto_record_passwords
+            || state
+                .hosts
+                .iter()
+                .any(|h| h.alias.eq_ignore_ascii_case(&profile.alias) && h.credential_key() != key)
+        {
+            return Ok(());
+        }
+        let vault = crate::PasswordVault::new(self.clone(), state.settings.vault_backend);
+        if vault.insert_password(&key, password)?
+            && !state.hosts.iter().any(|h| h.credential_key() == key)
+        {
+            state.hosts.push(profile);
+            self.save(&state)
+                .context("Password saved, but could not add host")?;
+        }
+        Ok(())
+    }
+
+    pub fn update_after_confirmation(
+        &self,
+        key: &str,
+        password: &str,
+        revision: u64,
+        backend: crate::VaultBackendMode,
+    ) -> Result<()> {
+        let _lock = self.lock("config.lock")?;
+        let state = self.load()?;
+        anyhow::ensure!(
+            state.settings.auto_record_passwords
+                && state.settings.vault_backend == backend
+                && state.hosts.iter().any(|h| h.credential_key() == key),
+            "Host or settings changed during login. Update skipped."
+        );
+        crate::PasswordVault::new(self.clone(), backend).replace_paused(key, password, revision)
+    }
+
     pub fn remove_host(&self, alias: &str) -> Result<Option<HostProfile>> {
+        let _lock = self.lock("config.lock")?;
         let mut state = self.load()?;
         let pos = state.hosts.iter().position(|h| h.alias == alias);
         let removed = pos.map(|idx| state.hosts.remove(idx));
-        if removed.is_some() {
+        if let Some(host) = &removed {
+            let key = host.credential_key();
+            if !state.hosts.iter().any(|h| h.credential_key() == key) {
+                crate::PasswordVault::new(self.clone(), state.settings.vault_backend)
+                    .delete_password(&key)?;
+            }
             self.save(&state)?;
         }
         Ok(removed)
@@ -127,24 +188,31 @@ impl ConfigStore {
         port: Option<u16>,
     ) -> Result<Option<HostProfile>> {
         let state = self.load()?;
-        // First try case-insensitive match on alias
-        if let Some(h) = state
+        let matches_identity =
+            |h: &HostProfile| user.is_none_or(|u| h.user == u) && port.is_none_or(|p| h.port == p);
+        let alias = state
             .hosts
             .iter()
-            .find(|h| h.alias.eq_ignore_ascii_case(hostname))
-        {
-            return Ok(Some(h.clone()));
-        }
-        // Then match by hostname + optional user + optional port
-        let found = state.hosts.into_iter().find(|h| {
-            h.hostname.eq_ignore_ascii_case(hostname)
-                && user.map_or(true, |u| h.user == u)
-                && port.map_or(true, |p| h.port == p)
+            .any(|h| h.alias.eq_ignore_ascii_case(hostname));
+        let mut candidates = state.hosts.into_iter().filter(|h| {
+            matches_identity(h)
+                && if alias {
+                    h.alias.eq_ignore_ascii_case(hostname)
+                } else {
+                    h.hostname.eq_ignore_ascii_case(hostname) && h.port == port.unwrap_or(22)
+                }
         });
-        Ok(found)
+        let Some(first) = candidates.next() else {
+            return Ok(None);
+        };
+        if candidates.any(|h| h.credential_key() != first.credential_key()) {
+            return Ok(None);
+        }
+        Ok(Some(first))
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> Result<AppSettings> {
+        let _lock = self.lock("config.lock")?;
         let mut state = self.load()?;
         f(&mut state.settings);
         let updated = state.settings.clone();
