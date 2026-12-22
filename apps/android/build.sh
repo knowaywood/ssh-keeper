@@ -31,17 +31,24 @@ if [ -n "${R8_JAR:-}" ]; then dex=(java -cp "$R8_JAR" com.android.tools.r8.D8); 
 "${dex[@]}" --lib "$api" --min-api 30 --output "$tmp/dex" "$tmp/classes.jar" "$out/jsch.jar"
 (cd "$tmp/dex" && zip -q -0 ../app.apk classes*.dex)
 zipalign -f 4 "$tmp/app.apk" "$tmp/aligned.apk"
-mkdir -p "$out/signing"
-chmod 700 "$out/signing"
-key="$out/signing/local.p12"
-if [ ! -f "$key" ]; then
-  umask 077
-  keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias local -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=SSH Keeper Local"
+if [ -n "${ANDROID_RELEASE_KEYSTORE:-}" ]; then
+  key="$ANDROID_RELEASE_KEYSTORE"
+  password=env:ANDROID_RELEASE_PASSWORD
+  : "${ANDROID_RELEASE_PASSWORD:?Set ANDROID_RELEASE_PASSWORD for release signing}"
+else
+  password=pass:android
+  mkdir -p "$out/signing"
+  chmod 700 "$out/signing"
+  key="$out/signing/local.p12"
+  if [ ! -f "$key" ]; then
+    umask 077
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias local -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=SSH Keeper Local"
+  fi
+  chmod 600 "$key"
 fi
-chmod 600 "$key"
 sign=(apksigner)
 if [ -n "${APKSIGNER_JAR:-}" ]; then sign=(java -cp "$APKSIGNER_JAR:$(dirname "$APKSIGNER_JAR")/apksig.jar" com.android.apksigner.ApkSignerTool); fi
 apk="$out/ssh-keeper-android.apk"
-"${sign[@]}" sign --ks "$key" --ks-pass pass:android --out "$apk" "$tmp/aligned.apk"
+"${sign[@]}" sign --ks "$key" --ks-pass "$password" --out "$apk" "$tmp/aligned.apk"
 "${sign[@]}" verify --verbose "$apk"
 sha256sum "$apk"

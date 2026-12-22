@@ -20,7 +20,7 @@ apps/android/build.sh
 python3 apps/android/tests/smoke.py
 ```
 
-The script verifies the hashes of downloaded dependencies and writes a locally signed APK to `target/android/ssh-keeper-android.apk`. Keep `target/android/signing/local.p12` private and back it up before cleaning the build directory if you plan to update the same installation. This development key uses a fixed test password. Use a separate protected production signing key for distribution.
+The script verifies the hashes of downloaded dependencies and writes a locally signed APK to `target/android/ssh-keeper-android.apk`. Keep `target/android/signing/local.p12` private and back it up before cleaning the build directory if you plan to update the same installation. This development key uses a fixed test password. To sign for distribution, set ANDROID_RELEASE_KEYSTORE to the absolute path of a separate protected keystore and supply ANDROID_RELEASE_PASSWORD through the environment.
 
 The smoke test requires Paramiko and runs a temporary loopback SSH server against the Java connection class. It checks two users on the same port, terminal I/O and rejection before password authentication. It does not exercise Android APIs.
 
