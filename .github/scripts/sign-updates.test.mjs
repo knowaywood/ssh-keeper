@@ -34,6 +34,7 @@ test("sign all installer formats and preserve v0.1.1 download links", (t) => {
     "darwin-aarch64-app": "macos-arm64.app.tar.gz",
     "linux-x86_64-appimage": "linux-x64.AppImage",
     "linux-x86_64-deb": "linux-x64.deb",
+    "linux-aarch64-deb": "linux-arm64.deb",
   };
   for (const name of [...Object.values(formats), "macos-arm64.dmg"]) {
     writeFileSync(join(assets, "ssh-keeper-gui-" + name), name);

@@ -24,6 +24,9 @@ jobs:
           - platform: ubuntu-22.04
             label: linux-x64
             triple: x86_64-unknown-linux-gnu
+          - platform: ubuntu-22.04-arm
+            label: linux-arm64
+            triple: aarch64-unknown-linux-gnu
 
     runs-on: ${{ matrix.platform }}
 
@@ -39,7 +42,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Linux Tauri dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
@@ -66,7 +69,13 @@ jobs:
 
       - name: Build Tauri desktop app
         working-directory: apps/desktop
-        run: npm run tauri build
+        shell: bash
+        run: |
+          if [ "${{ matrix.label }}" = "linux-arm64" ]; then
+            npm run tauri build -- --bundles deb
+          else
+            npm run tauri build
+          fi
 
       - name: Collect and rename release assets (gui & cli only)
         shell: bash
@@ -90,8 +99,11 @@ jobs:
             # linuxdeploy also leaves its own *.AppImage tools in this directory.
             VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
             BUNDLE=apps/desktop/src-tauri/target/release/bundle
-            cp "$BUNDLE/appimage/SSH Keeper_${VERSION}_amd64.AppImage" "release-assets/ssh-keeper-gui-${LABEL}.AppImage"
-            cp "$BUNDLE/deb/SSH Keeper_${VERSION}_amd64.deb" "release-assets/ssh-keeper-gui-${LABEL}.deb"
+            ARCH=$(dpkg --print-architecture)
+            if [ "$ARCH" = amd64 ]; then
+              cp "$BUNDLE/appimage/SSH Keeper_${VERSION}_amd64.AppImage" "release-assets/ssh-keeper-gui-${LABEL}.AppImage"
+            fi
+            cp "$BUNDLE/deb/SSH Keeper_${VERSION}_${ARCH}.deb" "release-assets/ssh-keeper-gui-${LABEL}.deb"
           fi
           ls -lh release-assets/
 
@@ -113,7 +125,7 @@ jobs:
         run: |
           echo "enabled=$HAS_KEY" >> "$GITHUB_OUTPUT"
           if [ "$HAS_KEY" != true ]; then
-            echo "Local signing required. Download the three build artifacts and sign before publishing." >> "$GITHUB_STEP_SUMMARY"
+            echo "Local signing required. Download all four build artifacts and sign before publishing." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -158,8 +170,9 @@ jobs:
           - **Windows (x64)**: \`ssh-keeper-gui-windows-x64-setup.exe\` or \`ssh-keeper-gui-windows-x64.msi\`
           - **macOS (Apple Silicon)**: \`ssh-keeper-gui-macos-arm64.dmg\`
           - **Linux (x64)**: \`ssh-keeper-gui-linux-x64.AppImage\` or \`ssh-keeper-gui-linux-x64.deb\`
+          - **Ubuntu (ARM64)**: \`ssh-keeper-gui-linux-arm64.deb\`
 
           ### Standalone CLI (Optional, headless)
           - **Windows**: \`ssh-keeper-cli-windows-x64.exe\`
           - **macOS**: \`ssh-keeper-cli-macos-arm64\`
-          - **Linux**: \`ssh-keeper-cli-linux-x64\`"
+          - **Linux**: \`ssh-keeper-cli-linux-x64\` or \`ssh-keeper-cli-linux-arm64\`"

@@ -119,17 +119,37 @@ impl ConfigStore {
     }
 
     /// Serialize alias checks with manual edits and never replace existing credentials.
-    pub fn record_first_login(&self, profile: HostProfile, password: &str) -> Result<()> {
+    pub fn record_first_login(&self, mut profile: HostProfile, password: &str) -> Result<()> {
         let _lock = self.lock("config.lock")?;
         let mut state = self.load()?;
         let key = profile.credential_key();
-        if !state.settings.auto_record_passwords
-            || state
+        if !state.settings.auto_record_passwords {
+            return Ok(());
+        }
+        // Direct logins use the address as their initial alias. Keep the first
+        // account's default intact when another account uses that address.
+        let taken = |alias: &str| {
+            state
                 .hosts
                 .iter()
-                .any(|h| h.alias.eq_ignore_ascii_case(&profile.alias) && h.credential_key() != key)
-        {
-            return Ok(());
+                .any(|h| h.alias.eq_ignore_ascii_case(alias) && h.credential_key() != key)
+        };
+        if taken(&profile.alias) {
+            if !profile.alias.eq_ignore_ascii_case(&profile.hostname)
+                || state.hosts.iter().any(|h| {
+                    h.alias.eq_ignore_ascii_case(&profile.alias)
+                        && !h.hostname.eq_ignore_ascii_case(&profile.hostname)
+                })
+            {
+                return Ok(());
+            }
+            let base = format!("{}-{}-{}", profile.user, profile.hostname, profile.port);
+            profile.alias = base.clone();
+            let mut suffix = 2;
+            while taken(&profile.alias) {
+                profile.alias = format!("{base}-{suffix}");
+                suffix += 1;
+            }
         }
         let vault = crate::PasswordVault::new(self.clone(), state.settings.vault_backend);
         if vault.insert_password(&key, password)?
@@ -188,19 +208,28 @@ impl ConfigStore {
         port: Option<u16>,
     ) -> Result<Option<HostProfile>> {
         let state = self.load()?;
-        let matches_identity =
-            |h: &HostProfile| user.is_none_or(|u| h.user == u) && port.is_none_or(|p| h.port == p);
-        let alias = state
+        // OpenSSH resolves the alias first, then applies explicit user/port
+        // overrides. Never redirect an alias to an unrelated literal host.
+        let mut aliases = state
             .hosts
             .iter()
-            .any(|h| h.alias.eq_ignore_ascii_case(hostname));
-        let mut candidates = state.hosts.into_iter().filter(|h| {
-            matches_identity(h)
-                && if alias {
-                    h.alias.eq_ignore_ascii_case(hostname)
-                } else {
-                    h.hostname.eq_ignore_ascii_case(hostname) && h.port == port.unwrap_or(22)
-                }
+            .filter(|h| h.alias.eq_ignore_ascii_case(hostname));
+        let alias = aliases.next();
+        if let Some(default) = alias {
+            if aliases.any(|h| h.credential_key() != default.credential_key()) {
+                return Ok(None);
+            }
+            if user.is_none_or(|u| u == default.user) && port.is_none_or(|p| p == default.port) {
+                return Ok(Some(default.clone()));
+            }
+        }
+        let hostname = alias.map_or(hostname, |h| h.hostname.as_str());
+        let user = user.or_else(|| alias.map(|h| h.user.as_str()));
+        let port = port.unwrap_or_else(|| alias.map_or(22, |h| h.port));
+        let mut candidates = state.hosts.iter().filter(|h| {
+            h.hostname.eq_ignore_ascii_case(hostname)
+                && h.port == port
+                && user.is_none_or(|u| h.user == u)
         });
         let Some(first) = candidates.next() else {
             return Ok(None);
@@ -208,7 +237,7 @@ impl ConfigStore {
         if candidates.any(|h| h.credential_key() != first.credential_key()) {
             return Ok(None);
         }
-        Ok(Some(first))
+        Ok(Some(first.clone()))
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> Result<AppSettings> {

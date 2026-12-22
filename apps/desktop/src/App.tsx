@@ -196,6 +196,11 @@ export const App: React.FC = () => {
   }, [snapshot, query]);
 
   const handleSaveHost = async (req: SaveHostRequest) => {
+    if (!editingHost && snapshot?.hosts.some(
+      ({ profile }) => profile.alias.toLowerCase() === req.alias.toLowerCase()
+    )) {
+      throw "This alias is already in use. Choose a different alias for the new account.";
+    }
     const next = await api.saveHost(req);
     setSnapshot(next);
     setSettingsDraft(next.settings);

@@ -38,7 +38,10 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **Windows (x64)**: `ssh-keeper-gui-windows-x64-setup.exe` or `ssh-keeper-gui-windows-x64.msi`
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
+- **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
+
+On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
 
 ## Tray mode
 
@@ -58,7 +61,7 @@ The release workflow signs Windows NSIS and MSI installers, the macOS app archiv
 
 For automatic publishing, set the GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY` to the private key matching the public key in `apps/desktop/src-tauri/tauri.conf.json`. For an encrypted key, set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` too. Back up the key securely and reuse it across releases. The tag must match the desktop Cargo and Tauri versions.
 
-Without a repository signing key, Actions builds the packages and leaves publication to the maintainer. Extract all three build artifacts into `all-assets/`, then run `node .github/scripts/sign-updates.mjs` from the repository root with `GITHUB_REPOSITORY`, `GITHUB_REF_NAME` and the signing variables set locally. Publish the packages together with the generated `latest.json`.
+Without a repository signing key, Actions builds the packages and leaves publication to the maintainer. Extract all four build artifacts into `all-assets/`, then run `node .github/scripts/sign-updates.mjs` from the repository root with `GITHUB_REPOSITORY`, `GITHUB_REF_NAME` and the signing variables set locally. Publish the packages together with the generated `latest.json`.
 
 ## Building from Source
 
@@ -73,6 +76,10 @@ npm run tauri dev     # development mode
 # or
 npm run tauri build   # production installer
 ```
+
+## Multiple accounts on one server
+
+Give each account a distinct alias when adding hosts manually. Both `alice@10.0.0.8` and `bob@10.0.0.8` can use the same port. When automatic recording encounters an address already used as an alias, it keeps the original default and assigns the new account a separate alias such as `bob-10.0.0.8-22`.
 
 ## CLI Usage
 

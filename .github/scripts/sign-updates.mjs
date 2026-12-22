@@ -21,6 +21,7 @@ const assets = {
   "darwin-aarch64-app": "macos-arm64.app.tar.gz",
   "linux-x86_64-appimage": "linux-x64.AppImage",
   "linux-x86_64-deb": "linux-x64.deb",
+  "linux-aarch64-deb": "linux-arm64.deb",
 };
 
 // Minisign public keys and signatures contain the same 8-byte key ID.

@@ -379,3 +379,78 @@ exit 255"#,
     );
     assert!(!AuthGate::paused(&store, KEY).unwrap());
 }
+
+#[test]
+fn same_ip_second_account_is_recorded_and_reused_without_changing_default() {
+    let (_dir, store, vault) = setup();
+    for profile in
+        parse_ssh_config_hosts("Host fresh.test\n HostName fresh.test\n User alice\n Port 2202\n")
+    {
+        store.upsert_host(profile).unwrap();
+    }
+    let original = "alice@fresh.test:2202";
+    vault.set_password(original, "alice-saved").unwrap();
+    run(
+        &store,
+        &format!(
+            r#"test "$("$SSH_ASKPASS" "new@fresh.test's password:")" = first-input
+echo '{SUCCESS}' >&2"#
+        ),
+        &["new@fresh.test"],
+        0,
+    );
+    assert_eq!(
+        vault.get_password(FRESH).unwrap().as_deref(),
+        Some("first-input")
+    );
+    let second = store
+        .find_host_by_target("fresh.test", Some("new"), None)
+        .unwrap()
+        .unwrap();
+    assert_ne!(second.alias, "fresh.test");
+    for args in [
+        vec!["new@fresh.test"],
+        vec!["-l", "new", "fresh.test"],
+        vec![second.alias.as_str()],
+    ] {
+        run(
+            &store,
+            r#"test "$("$SSH_ASKPASS" "new@fresh.test's password:")" = first-input"#,
+            &args,
+            0,
+        );
+    }
+    run(
+        &store,
+        r#"test "$("$SSH_ASKPASS" "alice@fresh.test's password:")" = alice-saved"#,
+        &["fresh.test"],
+        0,
+    );
+}
+
+#[test]
+fn explicit_user_respects_alias_endpoint_and_port() {
+    let (_dir, store, vault) = setup();
+    for profile in parse_ssh_config_hosts("Host 192.0.2.1\n HostName 192.0.2.1\n User alice\nHost work\n HostName 192.0.2.1\n User bob\nHost alternate\n HostName 192.0.2.1\n User bob\n Port 2222\n") {
+        store.upsert_host(profile).unwrap();
+    }
+    vault.set_password("bob@192.0.2.1:22", "bob-saved").unwrap();
+    run(
+        &store,
+        r#"test "$("$SSH_ASKPASS" "bob@192.0.2.1's password:")" = bob-saved"#,
+        &["bob@192.0.2.1"],
+        0,
+    );
+    assert!(store
+        .find_host_by_target("192.0.2.1", Some("Bob"), None)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .find_host_by_target("192.0.2.1", Some("bob"), Some(2223))
+        .unwrap()
+        .is_none());
+    assert!(store
+        .find_host_by_target("alternate", Some("alice"), None)
+        .unwrap()
+        .is_none());
+}
