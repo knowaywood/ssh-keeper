@@ -1,3 +1,4 @@
+import { getDashboard, testHostConnection } from "../../../packages/api";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
@@ -67,6 +68,8 @@ let mockState: DashboardSnapshot = {
 };
 
 export const api = {
+  exportBackup: (passphrase: string) => invoke<string>("export_backup", { passphrase }),
+  importBackup: (data: string, passphrase: string) => invoke<string>("import_backup", { data, passphrase }),
   async trayStartup(enabled?: boolean): Promise<boolean> {
     return invoke<boolean>("tray_startup", { enabled });
   },
@@ -77,7 +80,7 @@ export const api = {
 
   async getDashboard(): Promise<DashboardSnapshot> {
     if (isTauriRuntime()) {
-      return invoke<DashboardSnapshot>("get_dashboard");
+      return getDashboard<DashboardSnapshot>();
     }
     return structuredClone(mockState);
   },
@@ -181,7 +184,7 @@ export const api = {
 
   async testHostConnection(alias: string): Promise<ConnectionTestResult> {
     if (isTauriRuntime()) {
-      return invoke<ConnectionTestResult>("test_host_connection", { alias });
+      return testHostConnection(alias);
     }
     return {
       reachable: true,

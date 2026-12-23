@@ -6,6 +6,7 @@ members = [
 ]
 exclude = [
     "apps/desktop/src-tauri",
+    "apps/android/src-tauri",
 ]
 
 [workspace.package]

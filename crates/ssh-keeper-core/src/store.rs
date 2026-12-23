@@ -88,7 +88,7 @@ impl ConfigStore {
         Ok(state)
     }
 
-    fn save(&self, state: &AppState) -> Result<()> {
+    pub(crate) fn save(&self, state: &AppState) -> Result<()> {
         self.ensure_dir()?;
         let path = self.config_file_path();
         let tmp_path = self.config_dir.join("config.json.tmp");

@@ -17,6 +17,19 @@ final class Vault {
     private static final int AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG
         | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
 
+    static void verifyExport(Activity activity, Runnable done, Consumer<String> failed) {
+        new BiometricPrompt.Builder(activity).setTitle("Export encrypted SSH Keeper backup")
+            .setAllowedAuthenticators(AUTH).build().authenticate(new CancellationSignal(),
+                activity.getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                    @Override public void onAuthenticationError(int code, CharSequence text) {
+                        failed.accept(text.toString());
+                    }
+                    @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                        done.run();
+                    }
+                });
+    }
+
     private static SecretKey key() throws Exception {
         KeyStore store = KeyStore.getInstance(STORE);
         store.load(null);
@@ -40,7 +53,7 @@ final class Vault {
             if (save) cipher.init(Cipher.ENCRYPT_MODE, key());
             else cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, input, 0, 12));
             BiometricPrompt prompt = new BiometricPrompt.Builder(activity)
-                .setTitle(save ? "保存 SSH 密码" : "使用已保存的密码")
+                .setTitle(save ? "Save SSH password" : "Use saved password")
                 .setAllowedAuthenticators(AUTH).build();
             prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
                 activity.getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
@@ -62,13 +75,13 @@ final class Vault {
                                 done.accept(c.doFinal(input, 12, input.length - 12));
                             }
                         } catch (Exception e) {
-                            failed.accept("密码操作失败，请重新保存密码");
+                            failed.accept("Could not access the password. Save it again.");
                         } finally { Arrays.fill(input, (byte) 0); }
                     }
                 });
         } catch (Exception e) {
             Arrays.fill(input, (byte) 0);
-            failed.accept("无法使用系统密钥库。请先设置锁屏密码，或使用临时密码连接。");
+            failed.accept("Keystore unavailable. Set a screen lock or connect with a temporary password.");
         }
     }
 }

@@ -1,0 +1,63 @@
+package io.sshkeeper.mobile;
+
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+public class TestRoutes {
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(args[0]);
+        CyclicBarrier bothReady = new CyclicBarrier(2);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        List<Future<?>> runs = new ArrayList<>();
+        for (String user : Arrays.asList("direct", "inside")) {
+            runs.add(pool.submit(() -> {
+                boolean routed = user.equals("inside");
+                Connection.Login gateway = new Connection.Login("127.0.0.1", port, "gateway", 30, 3,
+                    "test-gateway".getBytes(UTF_8), null);
+                Connection.Login target = new Connection.Login(routed ? "internal.test" : "127.0.0.1",
+                    routed ? 2222 : port, user, 30, 3, "test-pass".getBytes(UTF_8),
+                    Files.readAllBytes(Paths.get(routed ? args[4] : args[1])));
+                Connection c = new Connection();
+                List<String> checks = new ArrayList<>();
+                ByteArrayOutputStream reply = new ByteArrayOutputStream();
+                c.run(target, routed ? gateway : null, new Connection.Events() {
+                    public void verify(String endpoint, String key) {
+                        checks.add(endpoint);
+                        assert key.equals(endpoint.equals("internal.test:2222") ? args[3] : args[2]);
+                    }
+                    public void ready() {
+                        try {
+                            bothReady.await(10, TimeUnit.SECONDS);
+                            try (RemoteFiles files = c.files()) {
+                                String home = files.home();
+                                String path = RemoteFiles.child(home, "测试 " + user + ".txt");
+                                files.upload(path, new ByteArrayInputStream(user.getBytes(UTF_8)));
+                                assert files.list(home).size() == 1;
+                                try {
+                                    files.upload(path, new ByteArrayInputStream(new byte[0]));
+                                    throw new AssertionError("overwrote existing file");
+                                } catch (IOException expected) {}
+                                ByteArrayOutputStream data = new ByteArrayOutputStream();
+                                files.download(path, data);
+                                assert data.toString("UTF-8").equals(user);
+                            }
+                            c.send(user.getBytes(UTF_8));
+                        } catch (Exception e) { throw new AssertionError(e); }
+                    }
+                    public void output(byte[] bytes) { reply.write(bytes, 0, bytes.length); }
+                });
+                assert checks.equals(routed ? Arrays.asList(gateway.endpoint(), target.endpoint())
+                    : Collections.singletonList(target.endpoint()));
+                assert reply.toString("UTF-8").equals(user + ":" + user);
+                assert !c.passwordAttempted();
+                assert Arrays.equals(target.key, new byte[target.key.length]);
+                return null;
+            }));
+        }
+        pool.shutdown();
+        for (Future<?> run : runs) run.get(20, TimeUnit.SECONDS);
+    }
+}

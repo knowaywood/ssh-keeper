@@ -8,3 +8,8 @@ Cargo.lock
 *.tmp
 .DS_Store
 /apps/desktop/src-tauri/gen/schemas/
+/apps/android/dist
+/apps/android/src-tauri/target
+/apps/android/src-tauri/gen
+/apps/android/.gradle
+/apps/android/build

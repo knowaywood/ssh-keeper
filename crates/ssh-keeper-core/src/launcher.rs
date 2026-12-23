@@ -1,9 +1,12 @@
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(feature = "desktop")]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "desktop")]
 use anyhow::{Context, Result};
 
+#[cfg(feature = "desktop")]
 use crate::model::HostProfile;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -17,7 +20,7 @@ pub struct ConnectionTestResult {
 pub fn test_tcp_connection(hostname: &str, port: u16, timeout_secs: u64) -> ConnectionTestResult {
     let addr_str = format!("{hostname}:{port}");
     let start = Instant::now();
-    let addrs = match addr_str.to_socket_addrs() {
+    let addrs = match (hostname, port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
         Err(e) => {
             return ConnectionTestResult {
@@ -56,6 +59,7 @@ pub fn test_tcp_connection(hostname: &str, port: u16, timeout_secs: u64) -> Conn
 }
 
 /// Launch VS Code Remote-SSH directly to a managed host.
+#[cfg(feature = "desktop")]
 pub fn launch_in_vscode(host: &HostProfile) -> Result<()> {
     let remote_arg = format!("ssh-remote+{}", host.alias);
     let mut args = vec!["--remote".to_string(), remote_arg];
@@ -88,6 +92,7 @@ pub fn launch_in_vscode(host: &HostProfile) -> Result<()> {
 }
 
 /// Open an interactive OS terminal running `ssh-keeper-proxy <alias>` (or system `ssh`).
+#[cfg(feature = "desktop")]
 pub fn launch_in_terminal(host: &HostProfile, wrapper_path: Option<&str>) -> Result<()> {
     let ssh_bin = wrapper_path.unwrap_or("ssh");
 

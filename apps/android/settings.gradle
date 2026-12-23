@@ -1,0 +1,4 @@
+rootProject.name = 'ssh-keeper'
+include ':tauri-android'
+project(':tauri-android').projectDir = file(System.getenv('TAURI_ANDROID_LIBRARY_PATH'))
+project(':tauri-android').buildFileName = 'build.gradle.kts'

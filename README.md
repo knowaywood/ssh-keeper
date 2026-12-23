@@ -39,10 +39,25 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+ (beta)**: `ssh-keeper-android.apk` — [setup and limitations](apps/android/README.md)
+- **Android 11+** — [SSH Keeper Preview 0.1.7-beta.4](https://github.com/knowaywood/ssh-keeper/releases/tag/android-v0.1.7-beta.4) installs alongside the original app with separate storage. [Setup and limitations](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
+
+## Moving hosts and passwords between devices
+
+Encrypted backups require a desktop build from this revision or later. Desktop v0.1.6 does not support this format.
+
+On Android use **Backup → Export** or **Backup → Import** on the English dashboard. The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop follow these steps.
+
+1. On the source desktop, open **Keepalive & Security → Encrypted backup → Export Backup**. Choose a unique backup passphrase of at least 12 characters. Complete the system verification prompt. The app writes an encrypted `.sshk` file to Downloads.
+2. Transfer the file privately. Keep the passphrase separately. Losing it makes the backup unrecoverable.
+3. On the destination desktop, choose **Import Backup** in the same section. Select the file and enter the backup passphrase. Only import files you trust.
+4. Review jump hosts and identity file paths, transfer any required private keys separately, then choose **Sync Config** on the hosts page.
+
+Backups include managed host profiles, saved passwords and paused autofill status. Global settings and private key contents stay local. Existing aliases are preserved. A matching account can receive a missing password, but existing passwords are never replaced. If a vault write fails, some hosts and passwords may already be imported. Resolve the vault error and retry.
+
+The v1 format uses PBKDF2-HMAC-SHA256 (600,000 iterations), a random salt and AES-256-GCM. Files are limited to 16 MiB.
 
 ## Tray mode
 

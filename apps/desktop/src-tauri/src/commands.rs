@@ -12,18 +12,9 @@ use ssh_keeper_core::vscode::{
     bind_vscode_ssh, default_vscode_settings_path, get_vscode_ssh_path, unbind_vscode_ssh,
 };
 use ssh_keeper_core::{
-    verify_os_user, AppSettings, ConfigStore, ConnectionTestResult, HostProfile, KeepaliveConfig,
-    PasswordVault,
+    verify_os_user, AppSettings, ConfigStore, ConnectionTestResult, CredentialStatus, HostProfile,
+    HostView, KeepaliveConfig, PasswordVault,
 };
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HostView {
-    pub profile: HostProfile,
-    pub has_password: bool,
-    pub credential_status: &'static str,
-    pub credential_key: String,
-    pub effective_keepalive: KeepaliveConfig,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VscodeStatusView {
@@ -204,25 +195,13 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
         .into_iter()
         .map(|profile| {
             let key = profile.credential_key();
-            let (has_password, credential_status) = match has_password(&key) {
-                Err(_) => (false, "vault_error"),
-                Ok(false) => (false, "missing"),
-                Ok(true) => match ssh_keeper_core::auth::AuthGate::paused(&store, &key) {
-                    Ok(true) => (true, "paused"),
-                    Ok(false) => (true, "saved"),
-                    Err(_) => (true, "status_error"),
-                },
+            let status = match has_password(&key) {
+                Err(_) => CredentialStatus::VaultError,
+                Ok(saved) => CredentialStatus::from_saved(saved, || {
+                    ssh_keeper_core::auth::AuthGate::paused(&store, &key).ok()
+                }),
             };
-            let effective_keepalive = profile
-                .effective_keepalive(&state.settings.default_keepalive)
-                .clone();
-            HostView {
-                profile,
-                has_password,
-                credential_status,
-                credential_key: key,
-                effective_keepalive,
-            }
+            HostView::new(profile, status, &state.settings.default_keepalive)
         })
         .collect();
 
@@ -608,6 +587,36 @@ pub fn open_external_url(url: String) -> Result<(), String> {
             .map_err(map_err)?;
         Ok(())
     }
+}
+
+#[tauri::command]
+pub async fn export_backup(app: tauri::AppHandle, passphrase: String) -> Result<String, String> {
+    use std::io::Write;
+    use tauri::Manager;
+    let dir = app.path().download_dir().map_err(map_err)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::default_store().map_err(map_err)?;
+        let data = ssh_keeper_core::backup::export(&store, &passphrase).map_err(map_err)?;
+        fs::create_dir_all(&dir).map_err(map_err)?;
+        let path = dir.join(format!("ssh-keeper-{}.sshk", Utc::now().format("%Y%m%d-%H%M%S")));
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(map_err)?;
+        file.write_all(data.as_bytes()).map_err(map_err)?;
+        file.as_file().sync_all().map_err(map_err)?;
+        file.persist_noclobber(&path).map_err(map_err)?;
+        Ok(format!("Backup saved to {}", path.display()))
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn import_backup(data: String, passphrase: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::default_store().map_err(map_err)?;
+        ssh_keeper_core::backup::import(&store, &data, &passphrase).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[cfg(test)]

@@ -1,0 +1,4 @@
+<resources>
+    <style name="KeeperDark" parent="Theme.AppCompat.NoActionBar" />
+    <style name="KeeperLight" parent="Theme.AppCompat.Light.NoActionBar" />
+</resources>

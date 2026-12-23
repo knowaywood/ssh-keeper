@@ -165,3 +165,85 @@ pub struct AppState {
     #[serde(default)]
     pub hosts: Vec<HostProfile>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialStatus {
+    Saved,
+    Paused,
+    Missing,
+    VaultError,
+    StatusError,
+}
+
+impl CredentialStatus {
+    pub fn from_saved(saved: bool, paused: impl FnOnce() -> Option<bool>) -> Self {
+        if !saved {
+            return Self::Missing;
+        }
+        match paused() {
+            Some(true) => Self::Paused,
+            Some(false) => Self::Saved,
+            None => Self::StatusError,
+        }
+    }
+}
+
+/// Public dashboard data. Secret storage and user verification stay with each platform.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostView {
+    pub profile: HostProfile,
+    pub has_password: bool,
+    pub credential_status: CredentialStatus,
+    pub credential_key: String,
+    pub effective_keepalive: KeepaliveConfig,
+}
+
+impl HostView {
+    pub fn new(profile: HostProfile, status: CredentialStatus, defaults: &KeepaliveConfig) -> Self {
+        Self {
+            credential_key: profile.credential_key(),
+            effective_keepalive: profile.effective_keepalive(defaults).clone(),
+            has_password: !matches!(
+                status,
+                CredentialStatus::Missing | CredentialStatus::VaultError
+            ),
+            credential_status: status,
+            profile,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_endpoint_has_separate_accounts_and_status() {
+        let defaults = KeepaliveConfig::default();
+        let view = |user: &str, saved, paused| {
+            let profile = serde_json::from_value(serde_json::json!({
+                "alias": "lab", "user": user, "hostname": "192.0.2.1"
+            }))
+            .unwrap();
+            HostView::new(
+                profile,
+                CredentialStatus::from_saved(saved, || paused),
+                &defaults,
+            )
+        };
+        let a = view("alice", true, Some(true));
+        let b = view("bob", false, None);
+        assert_eq!(a.credential_key, "alice@192.0.2.1:22");
+        assert_eq!(b.credential_key, "bob@192.0.2.1:22");
+        assert_eq!(a.credential_status, CredentialStatus::Paused);
+        assert!(a.has_password);
+        assert_eq!(b.credential_status, CredentialStatus::Missing);
+        assert!(!b.has_password);
+        assert_eq!(a.effective_keepalive, defaults);
+        assert_eq!(
+            view("bob", true, None).credential_status,
+            CredentialStatus::StatusError
+        );
+    }
+}

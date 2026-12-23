@@ -1,0 +1,55 @@
+buildscript {
+    repositories {
+        mavenCentral()
+        maven { url = System.getenv('GOOGLE_MAVEN_URL') ?: 'https://dl.google.com/dl/android/maven2/' }
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.11.1'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.21'
+    }
+}
+allprojects {
+    repositories {
+        mavenCentral()
+        maven { url = System.getenv('GOOGLE_MAVEN_URL') ?: 'https://dl.google.com/dl/android/maven2/' }
+    }
+}
+project(':tauri-android').layout.buildDirectory.set(file('build/tauri-android'))
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+def staging = file('../../target/android')
+def config = new groovy.json.JsonSlurper().parse(file('src-tauri/tauri.conf.json'))
+android {
+    namespace 'io.sshkeeper.mobile'
+    compileSdk 36
+    buildFeatures { buildConfig = true }
+    defaultConfig {
+        def preview = project.hasProperty('keeperPreview')
+        applicationId preview ? config.identifier + '.preview' : config.identifier
+        manifestPlaceholders = [keeperLabel: preview ? 'SSH Keeper Preview' : 'SSH Keeper']
+        minSdk config.bundle.android.minSdkVersion
+        targetSdk 35
+        versionCode config.bundle.android.versionCode
+        versionName config.version
+    }
+    sourceSets.main {
+        manifest.srcFile 'AndroidManifest.xml'
+        java.srcDirs = ['src', "$staging/kotlin"]
+        res.srcDirs = ['res']
+        assets.srcDirs = [System.getenv('KEEPER_ASSETS') ?: 'assets']
+        jniLibs.srcDirs = ["$staging/jniLibs"]
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging.resources.excludes += ['META-INF/versions/**', 'META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/INDEX.LIST']
+}
+dependencies {
+    implementation project(':tauri-android')
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.lifecycle:lifecycle-process:2.8.7'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation files("$staging/jsch.jar", "$staging/bcprov.jar")
+}

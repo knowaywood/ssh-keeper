@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SSH Keeper",
+  "version": "0.1.7-beta.4",
+  "identifier": "io.sshkeeper.mobile",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "title": "SSH Keeper", "useHttpsScheme": true }],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": { "icon": ["../../desktop/src-tauri/icons/icon.png"], "android": { "minSdkVersion": 30, "versionCode": 6 } }
+}

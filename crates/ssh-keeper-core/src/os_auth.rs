@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 /// macOS login password via `dscl -authonly`, or Linux polkit `pkexec` dialog) before
 /// revealing sensitive stored passwords in the UI or CLI.
 ///
-/// Note: This is ONLY called when the user explicitly requests to view a stored password.
+/// Note: This is called for explicit password reveal and encrypted backup export.
 /// Automated SSH connections via `ssh-keeper-wrap` do NOT invoke this check.
 pub fn verify_os_user(reason: &str) -> Result<()> {
     #[cfg(target_os = "windows")]

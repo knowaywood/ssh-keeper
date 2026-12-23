@@ -1,3 +1,5 @@
+import { BackupDialog } from "./components/BackupDialog";
+import { HostList } from "../../../packages/ui/HostList";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
@@ -8,7 +10,6 @@ import {
   Download,
   Eye,
   HeartPulse,
-  KeyRound,
   Link2,
   Link2Off,
   Lock,
@@ -17,7 +18,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Server,
   Settings,
   Sun,
@@ -52,6 +52,7 @@ export const App: React.FC = () => {
   const [changingStartup, setChangingStartup] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
+  const [backup, setBackup] = useState<"import" | "export" | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<HostView | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -112,7 +113,7 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    if (loading || dirtySettings || savingSettings || modalOpen || installing) return;
+    if (loading || dirtySettings || savingSettings || backup || modalOpen || installing) return;
     let timer: number | undefined;
     const onReturn = () => {
       window.clearTimeout(timer);
@@ -140,7 +141,7 @@ export const App: React.FC = () => {
       window.removeEventListener("blur", onLeave);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [loading, dirtySettings, savingSettings, modalOpen, installing, snapshot?.settings.tray_mode]);
+  }, [loading, dirtySettings, savingSettings, backup, modalOpen, installing, snapshot?.settings.tray_mode]);
 
   useEffect(() => {
     const mode: ThemeMode = snapshot?.settings.theme ?? "system";
@@ -181,19 +182,6 @@ export const App: React.FC = () => {
     }, 1000);
     return () => window.clearTimeout(timer);
   }, [revealed]);
-
-  const filteredHosts = useMemo(() => {
-    if (!snapshot) return [];
-    const q = query.trim().toLowerCase();
-    if (!q) return snapshot.hosts;
-    return snapshot.hosts.filter(
-      (h) =>
-        h.profile.alias.toLowerCase().includes(q) ||
-        h.profile.hostname.toLowerCase().includes(q) ||
-        h.profile.user.toLowerCase().includes(q) ||
-        (h.profile.notes ?? "").toLowerCase().includes(q)
-    );
-  }, [snapshot, query]);
 
   const handleSaveHost = async (req: SaveHostRequest) => {
     if (!editingHost && snapshot?.hosts.some(
@@ -614,142 +602,72 @@ export const App: React.FC = () => {
               </div>
             </header>
 
-            <div className="search-bar">
-              <Search size={16} className="muted" />
-              <input
-                placeholder="Search alias, IP, username, or notes..."
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-
-            {filteredHosts.length === 0 ? (
-              <div className="empty-state">
-                <Server size={36} className="muted" />
-                <h3>No matching hosts</h3>
-                <p className="muted">
-                  Click "Add Host" to create a new entry, or click "Import
-                  ~/.ssh/config" to load your existing SSH hosts.
-                </p>
-              </div>
-            ) : (
-              <div className="host-list">
-                {filteredHosts.map((item) => {
-                  const h = item.profile;
-                  return (
-                    <div key={h.alias} className="host-card">
-                      <div className="host-info">
-                        <div className="host-title-row">
-                          <span className="host-alias">{h.alias}</span>
-                          <span
-                            className={`tag ${
-                              item.credential_status === "saved" ? "tag-green" : item.credential_status === "missing" ? "tag-gray" : "tag-error"
-                            }`}
-                          >
-                            <KeyRound size={12} />
-                            {({
-                              saved: "Saved · Unverified",
-                              paused: "Autofill paused",
-                              missing: "No Password",
-                              vault_error: "Vault unavailable",
-                              status_error: "Cannot read autofill status",
-                            })[item.credential_status]}
-                          </span>
-                          <span
-                            className={`tag ${
-                              item.effective_keepalive.enabled
-                                ? "tag-blue"
-                                : "tag-gray"
-                            }`}
-                          >
-                            <HeartPulse size={12} />
-                            {item.effective_keepalive.enabled
-                              ? `${item.effective_keepalive.server_alive_interval}s × ${item.effective_keepalive.server_alive_count_max}`
-                              : "Keepalive Off"}
-                          </span>
-                          {h.proxy_jump && (
-                            <span className="tag tag-gray">
-                              Jump: {h.proxy_jump}
-                            </span>
-                          )}
-                        </div>
-                        <div className="host-target">{item.credential_key}</div>
-                        {item.credential_status === "vault_error" && (
-                          <p className="muted">Unlock the system keyring or restore the matching vault.key and vault.enc from backup, then refresh.</p>
-                        )}
-                        {(h.notes || h.remote_path) && (
-                          <div className="host-meta">
-                            {h.notes && <span>{h.notes}</span>}
-                            {h.remote_path && (
-                              <span className="code-pill">{h.remote_path}</span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="host-actions">
-                        {item.credential_status === "paused" && (
-                          <button className="btn secondary sm" onClick={() => {
-                            setEditingHost(item);
-                            setModalOpen(true);
-                          }}>Update password</button>
-                        )}
-                        <button
-                          className="btn primary sm"
-                          onClick={() => handleOpenVscode(h.alias)}
-                          title="Open in VS Code Remote-SSH"
-                        >
-                          <Code2 size={14} /> VS Code
-                        </button>
-                        <button
-                          className="btn secondary sm"
-                          onClick={() => handleOpenTerminal(h.alias)}
-                          title="Open in system terminal"
-                        >
-                          <Terminal size={14} /> Terminal
-                        </button>
-                        <button
-                          className="btn secondary sm"
-                          disabled={testingAlias === h.alias}
-                          onClick={() => handleTest(h.alias)}
-                          title="Test TCP connectivity"
-                        >
-                          <Activity size={14} />
-                          {testingAlias === h.alias ? "Testing" : "Ping"}
-                        </button>
-                        {item.has_password && (
-                          <button
-                            className="icon-btn"
-                            disabled={revealingAlias === h.alias}
-                            onClick={() => handleRevealPassword(item)}
-                            title="Verify OS account to view password"
-                          >
-                            <Eye size={15} />
-                          </button>
-                        )}
-                        <button
-                          className="icon-btn"
-                          onClick={() => {
-                            setEditingHost(item);
-                            setModalOpen(true);
-                          }}
-                          title="Edit host"
-                        >
-                          <Pencil size={15} />
-                        </button>
-                        <button
-                          className="icon-btn danger"
-                          onClick={() => handleDeleteHost(h.alias)}
-                          title="Delete host"
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <HostList hosts={snapshot.hosts} query={query} onQuery={setQuery} locale="en"
+              hostId={item => item.profile.alias}
+              actions={item => {
+                const h = item.profile;
+                return (
+                  <div className="host-actions">
+                    {item.credential_status === "paused" && (
+                      <button className="btn secondary sm" onClick={() => {
+                        setEditingHost(item);
+                        setModalOpen(true);
+                      }}>Update password</button>
+                    )}
+                    <button
+                      className="btn primary sm"
+                      onClick={() => handleOpenVscode(h.alias)}
+                      title="Open in VS Code Remote-SSH"
+                    >
+                      <Code2 size={14} /> VS Code
+                    </button>
+                    <button
+                      className="btn secondary sm"
+                      onClick={() => handleOpenTerminal(h.alias)}
+                      title="Open in system terminal"
+                    >
+                      <Terminal size={14} /> Terminal
+                    </button>
+                    <button
+                      className="btn secondary sm"
+                      disabled={testingAlias === h.alias}
+                      onClick={() => handleTest(h.alias)}
+                      title="Test TCP connectivity"
+                    >
+                      <Activity size={14} />
+                      {testingAlias === h.alias ? "Testing" : "Ping"}
+                    </button>
+                    {item.has_password && (
+                      <button
+                        className="icon-btn"
+                        disabled={revealingAlias === h.alias}
+                        onClick={() => handleRevealPassword(item)}
+                        title="Verify OS account to view password"
+                      >
+                        <Eye size={15} />
+                      </button>
+                    )}
+                    <button
+                      className="icon-btn"
+                      onClick={() => {
+                        setEditingHost(item);
+                        setModalOpen(true);
+                      }}
+                      title="Edit host"
+                    >
+                      <Pencil size={15} />
+                    </button>
+                    <button
+                      className="icon-btn danger"
+                      onClick={() => handleDeleteHost(h.alias)}
+                      title="Delete host"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                );
+              }}
+            />
           </section>
         ) : (
           <section className="page">
@@ -786,6 +704,18 @@ export const App: React.FC = () => {
                     ? "Startup settings unavailable."
                     : "Changes apply immediately. Use the tray menu to open SSH Keeper or quit."}
                 </p>
+              </div>
+            )}
+
+            {isTauriRuntime() && (
+              <div className="card">
+                <h3>Encrypted backup</h3>
+                <p className="muted">Move hosts and saved passwords between computers. Private key files and app settings stay on this device.</p>
+                <div className="modal-footer">
+                  <button className="btn secondary" disabled={dirtySettings || savingSettings} onClick={() => setBackup("import")}>Import Backup</button>
+                  <button className="btn primary" onClick={() => setBackup("export")}>Export Backup</button>
+                </div>
+                {dirtySettings && <p className="muted">Save settings before importing.</p>}
               </div>
             )}
 
@@ -1052,6 +982,7 @@ export const App: React.FC = () => {
         )}
       </main>
 
+      {backup && <BackupDialog mode={backup} onClose={() => setBackup(null)} refresh={refresh} />}
       {modalOpen && (
         <HostModal
           initial={editingHost}

@@ -119,9 +119,10 @@ impl AuthGate {
         Ok(())
     }
 
-    pub(crate) fn changed(&mut self) -> Result<()> {
+    pub(crate) fn changed(&mut self, paused: bool) -> Result<()> {
         self.status = Status {
             revision: rand::random(),
+            paused,
             ..Default::default()
         };
         self.save()
@@ -146,7 +147,7 @@ mod tests {
         assert!(!AuthGate::paused(&store, "a@host:23").unwrap());
         let mut gate = AuthGate::acquire(&store, "a@host:22").unwrap();
         assert!(gate.is_paused() && gate.quiet());
-        gate.changed().unwrap();
+        gate.changed(false).unwrap();
         gate.reject(old).unwrap();
         assert!(!gate.is_paused() && !gate.quiet());
     }

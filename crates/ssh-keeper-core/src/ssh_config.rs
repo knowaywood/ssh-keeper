@@ -1,9 +1,14 @@
+#[cfg(feature = "desktop")]
 use std::fs;
+#[cfg(feature = "desktop")]
 use std::io::Write;
+#[cfg(feature = "desktop")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "desktop")]
 use anyhow::{Context, Result};
 use chrono::Utc;
+#[cfg(feature = "desktop")]
 use directories::BaseDirs;
 
 use crate::model::{HostProfile, KeepaliveConfig};
@@ -11,6 +16,7 @@ use crate::model::{HostProfile, KeepaliveConfig};
 const BLOCK_START: &str = "# >>> ssh-keeper managed start >>>";
 const BLOCK_END: &str = "# <<< ssh-keeper managed end <<<";
 
+#[cfg(feature = "desktop")]
 /// Returns the default `~/.ssh/config` path.
 pub fn default_ssh_config_path() -> Result<PathBuf> {
     let base = BaseDirs::new().context("unable to determine home directory")?;
@@ -61,6 +67,7 @@ pub fn render_managed_block(hosts: &[HostProfile], defaults: &KeepaliveConfig) -
     lines.join("\n")
 }
 
+#[cfg(feature = "desktop")]
 /// Safely replace or append the ssh-keeper managed block inside `~/.ssh/config`
 /// without altering any user-authored configuration outside the markers.
 pub fn sync_ssh_config(
@@ -134,6 +141,7 @@ pub fn sync_ssh_config(
     replace(&path, &updated)
 }
 
+#[cfg(feature = "desktop")]
 fn replace_or_append_block(existing: &str, new_block: &str) -> String {
     if let (Some(start), Some(end)) = (existing.find(BLOCK_START), existing.find(BLOCK_END)) {
         if start < end {
@@ -318,8 +326,10 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "desktop")]
     use tempfile::TempDir;
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn sync_backs_up_and_preserves_a_damaged_config() {
         let dir = TempDir::new().unwrap();
@@ -335,6 +345,7 @@ mod tests {
         assert_eq!(fs::read_to_string(backup).unwrap(), orig);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn sync_preserves_user_entries_and_updates_block() {
         let dir = TempDir::new().unwrap();

@@ -1,0 +1,37 @@
+main {
+  max-width: 740px;
+  margin: auto;
+  padding: 22px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+header, nav, .loading-screen { display: flex; align-items: center; gap: 10px; }
+header div { margin-right: auto; }
+strong { color: var(--tag-blue-text); font-size: 14px; }
+h1 { font-size: 26px; margin: 4px 0 0; }
+h2 { font-size: 15px; margin: 0; }
+.btn, .icon-btn { min-height: 46px; font-size: 14px; touch-action: manipulation; }
+.icon-btn { min-width: 44px; color: var(--text-secondary); }
+nav .btn, .host-actions .btn { flex: 1; white-space: nowrap; padding: 8px; }
+.btn:active, .icon-btn:active { opacity: .7; }
+.session.btn { width: 100%; margin-top: 8px; justify-content: flex-start; text-align: left; }
+.session span { margin-left: auto; color: var(--tag-green-text); flex-shrink: 0; }
+.search-bar { min-height: 48px; }
+.search-bar input { min-width: 0; font-size: 16px; }
+.host-card { flex-direction: column; align-items: stretch; padding: 14px; contain-intrinsic-block-size: auto 180px; }
+.host-alias { width: 100%; font-size: 18px; }
+.host-title-row { gap: 6px; }
+.host-target { font-size: 14px; margin-top: 4px; }
+.host-meta, .tag { font-size: 13px; }
+.host-actions { flex-wrap: wrap; }
+.tag { max-width: 100%; border-radius: 6px; padding: 4px 7px; }
+[role="alert"] { color: var(--alert-err-text); }
+@media (max-width: 390px) {
+  main { padding: 18px 12px; }
+  .host-actions .btn svg { display: none; }
+  .host-actions { gap: 4px; }
+}
+nav { flex-wrap: wrap; }
+nav .btn:first-child { flex-basis: 100%; }
