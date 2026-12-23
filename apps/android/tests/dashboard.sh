@@ -70,19 +70,26 @@ addEventListener("load", async () => {
       window.__TAURI_INTERNALS__ = {invoke: async (cmd,args) => {
         if (cmd === "get_dashboard") throw Error("no refresh in preview");
         calls.push({cmd,args});
-        return "Saved";
+        if (cmd === "export_backup") return {message:"Saved and synced",sync_error:null};
+        if (cmd === "import_backup") return {message:"Added 1 host",sync_error:"Config is read-only"};
+        if (cmd === "sync_config") return "Synced 1 host";
+        if (cmd === "import_ssh_config") return 2;
+        throw Error("Unexpected command");
       }};
       const click = async label => {
         [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label).click();
         await pause();
       };
-      await click("Keepalive & Security");
+      await click("Backup & Sync");
       await click("Export Backup");
       const password = () => document.querySelector('.modal input[type=password]');
       check(!password() && document.querySelector(".modal").textContent.includes("Anyone with this file"),"plaintext warning");
       await click("Verify & Export");
       check(calls.some(c => c.cmd === "export_backup" && !c.args?.passphrase),"system verification only");
+      check(document.querySelector(".modal").textContent.includes("Saved and synced"), "export result");
       await click("Done");
+      await click("Keepalive & Security");
+      await click("Backup & Sync");
       await click("Import Backup");
       const choose = async (name, data) => {
         const input = document.querySelector('.modal input[type=file]');
@@ -97,9 +104,17 @@ addEventListener("load", async () => {
       check(password(),"legacy passphrase");
       await choose("new.sshk.json",'{"format":"SSH-KEEPER-PLAIN-1"}');
       check(!password(),"no passphrase for JSON");
-      await click("Import");
+      await click("Import & Sync");
       for (let i = 0; !calls.some(c => c.cmd === "import_backup") && i < 6; i++) await pause();
-      check(calls.some(c => c.cmd === "import_backup" && c.args.passphrase === ""),"direct import " + JSON.stringify(calls) + " " + document.querySelector(".modal")?.innerText);
+      check(calls.some(c => c.cmd === "import_backup" && c.args.passphrase === ""), "direct import");
+      check(document.querySelector(".modal").textContent.includes("Config is read-only"), "partial success");
+      await click("Retry Sync");
+      check(calls.filter(c => c.cmd === "import_backup").length === 1, "no duplicate import");
+      check(document.querySelector(".modal").textContent.includes("Synced 1 host"), "sync retry");
+      await click("Done");
+      await click("Backup & Sync");
+      await click("Import SSH Config");
+      check(document.querySelector(".modal").textContent.includes("Added 2 hosts"), "local import");
     }
     document.body.dataset.result = "pass";
   } catch(e) { document.body.dataset.result = e.message; }

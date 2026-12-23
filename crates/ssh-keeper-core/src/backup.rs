@@ -202,7 +202,10 @@ fn merge(store: &ConfigStore, entries: Vec<Entry>) -> Result<String> {
             restored += 1;
         }
     }
-    Ok(format!("Added {added} hosts and {restored} passwords. Skipped {} existing aliases. Review paths before Sync Config.", entries.len()-added))
+    Ok(format!(
+        "Added {added} hosts and {restored} passwords. Skipped {} existing aliases.",
+        entries.len() - added
+    ))
 }
 
 #[cfg(test)]
@@ -271,6 +274,64 @@ mod tests {
         assert_eq!(other.get_password(&key)?.as_deref(), Some("secret-value"));
         assert!(AuthGate::paused(&target, &key)?);
         assert!(other.get_password(&third.credential_key())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn imported_alias_works_in_openssh_and_older_imports_are_repaired() -> Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let (store, _) = setup(&dir);
+        let path = dir.path().join("ssh/config");
+        let alias = "Super-Server-HNU";
+        let data = serde_json::json!({
+            "format": PLAIN_FORMAT,
+            "entries": [{
+                "host": {"alias": alias, "hostname": "192.0.2.17", "port": 2222, "user": "alice"},
+                "password": "test-secret", "paused": false
+            }]
+        });
+        import(&store, &data.to_string(), "")?;
+        assert_eq!(store.sync_hosts(&path)?, 1);
+        let config = fs::read_to_string(&path)?;
+        assert!(config.contains("Host Super-Server-HNU"));
+        assert!(!config.contains("test-secret"));
+
+        // An older restore left a managed account without an OpenSSH alias.
+        let manual = "Host personal\n    HostName 192.0.2.9\n";
+        fs::write(&path, manual)?;
+        assert_eq!(store.host_for_launch(alias, &path)?.hostname, "192.0.2.17");
+        let repaired = fs::read_to_string(&path)?;
+        assert!(repaired.starts_with(manual));
+        assert!(repaired.contains(&config));
+        store.host_for_launch(alias, &path)?;
+        assert_eq!(
+            fs::read_to_string(path.with_file_name("config.ssh-keeper.bak"))?,
+            manual
+        );
+        assert_eq!(fs::read_to_string(&path)?, repaired);
+
+        #[cfg(target_os = "linux")]
+        {
+            let check = std::process::Command::new("ssh")
+                .args(["-G", "-F"])
+                .arg(&path)
+                .arg(alias)
+                .output()?;
+            assert!(
+                check.status.success(),
+                "{}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            let effective = String::from_utf8(check.stdout)?;
+            for value in ["hostname 192.0.2.17", "user alice", "port 2222"] {
+                assert!(effective.lines().any(|line| line == value), "{value}");
+            }
+        }
+        let broken = "# >>> ssh-keeper managed start >>>";
+        fs::write(&path, broken)?;
+        assert!(store.host_for_launch(alias, &path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, broken);
         Ok(())
     }
 

@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use ssh_keeper_core::launcher::{launch_in_terminal, launch_in_vscode, test_tcp_connection};
-use ssh_keeper_core::ssh_config::{
-    default_ssh_config_path, parse_ssh_config_hosts, sync_ssh_config,
-};
+use ssh_keeper_core::ssh_config::{default_ssh_config_path, parse_ssh_config_hosts};
 use ssh_keeper_core::vscode::{
     bind_vscode_ssh, default_vscode_settings_path, get_vscode_ssh_path, unbind_vscode_ssh,
 };
@@ -254,11 +252,7 @@ pub fn save_host(req: SaveHostRequest) -> Result<DashboardSnapshot, String> {
     }
 
     if req.auto_sync {
-        if let Ok(cfg_path) = default_ssh_config_path() {
-            let latest = store.load().map_err(map_err)?;
-            sync_ssh_config(&cfg_path, &latest.hosts, &latest.settings.default_keepalive)
-                .map_err(map_err)?;
-        }
+        sync_store(&store)?;
     }
 
     get_dashboard()
@@ -268,11 +262,7 @@ pub fn save_host(req: SaveHostRequest) -> Result<DashboardSnapshot, String> {
 pub fn delete_host(alias: String) -> Result<DashboardSnapshot, String> {
     let store = ConfigStore::default_store().map_err(map_err)?;
     if store.remove_host(&alias).map_err(map_err)?.is_some() {
-        if let Ok(cfg_path) = default_ssh_config_path() {
-            let latest = store.load().map_err(map_err)?;
-            sync_ssh_config(&cfg_path, &latest.hosts, &latest.settings.default_keepalive)
-                .map_err(map_err)?;
-        }
+        sync_store(&store)?;
     }
 
     get_dashboard()
@@ -293,11 +283,7 @@ pub fn update_settings(settings: AppSettings) -> Result<DashboardSnapshot, Strin
         })
         .map_err(map_err)?;
 
-    if let Ok(cfg_path) = default_ssh_config_path() {
-        let latest = store.load().map_err(map_err)?;
-        sync_ssh_config(&cfg_path, &latest.hosts, &latest.settings.default_keepalive)
-            .map_err(map_err)?;
-    }
+    sync_store(&store)?;
 
     get_dashboard()
 }
@@ -305,14 +291,33 @@ pub fn update_settings(settings: AppSettings) -> Result<DashboardSnapshot, Strin
 #[tauri::command]
 pub fn sync_config() -> Result<String, String> {
     let store = ConfigStore::default_store().map_err(map_err)?;
-    let state = store.load().map_err(map_err)?;
-    let cfg_path = default_ssh_config_path().map_err(map_err)?;
-    sync_ssh_config(&cfg_path, &state.hosts, &state.settings.default_keepalive).map_err(map_err)?;
-    Ok(format!(
-        "Synced {} host(s) to {}",
-        state.hosts.len(),
-        cfg_path.display()
-    ))
+    sync_store(&store)
+}
+
+fn sync_store(store: &ConfigStore) -> Result<String, String> {
+    let path = default_ssh_config_path().map_err(map_err)?;
+    let count = store.sync_hosts(&path).map_err(|e| format!("{e:#}"))?;
+    Ok(format!("Synced {count} host(s) to {}", path.display()))
+}
+
+#[derive(Serialize)]
+pub struct TransferResult {
+    message: String,
+    sync_error: Option<String>,
+}
+
+// A completed transfer must never be repeated just to retry the SSH config write.
+fn finish_transfer(store: &ConfigStore, message: String) -> TransferResult {
+    match sync_store(store) {
+        Ok(summary) => TransferResult {
+            message: format!("{message} {summary}"),
+            sync_error: None,
+        },
+        Err(error) => TransferResult {
+            message,
+            sync_error: Some(error),
+        },
+    }
 }
 
 #[tauri::command]
@@ -370,23 +375,23 @@ pub fn toggle_vscode_binding(enable: bool) -> Result<VscodeStatusView, String> {
     Ok(build_vscode_status())
 }
 
+fn host_for_launch(alias: &str) -> Result<HostProfile, String> {
+    let path = default_ssh_config_path().map_err(map_err)?;
+    ConfigStore::default_store()
+        .map_err(map_err)?
+        .host_for_launch(alias, &path)
+        .map_err(|e| format!("{e:#}"))
+}
+
 #[tauri::command]
 pub fn open_in_vscode(alias: String) -> Result<(), String> {
-    let store = ConfigStore::default_store().map_err(map_err)?;
-    let host = store
-        .find_host_by_alias(&alias)
-        .map_err(map_err)?
-        .ok_or_else(|| format!("Host not found: {alias}"))?;
+    let host = host_for_launch(&alias)?;
     launch_in_vscode(&host).map_err(map_err)
 }
 
 #[tauri::command]
 pub fn open_in_terminal(alias: String) -> Result<(), String> {
-    let store = ConfigStore::default_store().map_err(map_err)?;
-    let host = store
-        .find_host_by_alias(&alias)
-        .map_err(map_err)?
-        .ok_or_else(|| format!("Host not found: {alias}"))?;
+    let host = host_for_launch(&alias)?;
     let wrapper = resolve_wrapper_path().map(|p| p.to_string_lossy().to_string());
     launch_in_terminal(&host, wrapper.as_deref()).map_err(map_err)
 }
@@ -590,7 +595,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn export_backup(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn export_backup(app: tauri::AppHandle) -> Result<TransferResult, String> {
     use std::io::Write;
     use tauri::Manager;
     let dir = app.path().download_dir().map_err(map_err)?;
@@ -598,22 +603,31 @@ pub async fn export_backup(app: tauri::AppHandle) -> Result<String, String> {
         let store = ConfigStore::default_store().map_err(map_err)?;
         let data = ssh_keeper_core::backup::export(&store).map_err(map_err)?;
         fs::create_dir_all(&dir).map_err(map_err)?;
-        let path = dir.join(format!("ssh-keeper-{}.sshk.json", Utc::now().format("%Y%m%d-%H%M%S")));
+        let path = dir.join(format!(
+            "ssh-keeper-{}.sshk.json",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        ));
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(map_err)?;
         file.write_all(&data).map_err(map_err)?;
         file.as_file().sync_all().map_err(map_err)?;
         file.persist_noclobber(&path).map_err(map_err)?;
-        Ok(format!("Unencrypted backup saved to {}. Delete it after transfer.", path.display()))
+        let message = format!(
+            "Unencrypted backup saved to {}. Delete it after transfer.",
+            path.display()
+        );
+        Ok(finish_transfer(&store, message))
     })
     .await
     .map_err(map_err)?
 }
 
 #[tauri::command]
-pub async fn import_backup(data: String, passphrase: String) -> Result<String, String> {
+pub async fn import_backup(data: String, passphrase: String) -> Result<TransferResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = ConfigStore::default_store().map_err(map_err)?;
-        ssh_keeper_core::backup::import(&store, &data, &passphrase).map_err(map_err)
+        let message =
+            ssh_keeper_core::backup::import(&store, &data, &passphrase).map_err(map_err)?;
+        Ok(finish_transfer(&store, message))
     })
     .await
     .map_err(map_err)?

@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   Code2,
   Copy,
-  Download,
   Eye,
   HeartPulse,
   Link2,
@@ -52,7 +51,7 @@ export const App: React.FC = () => {
   const [changingStartup, setChangingStartup] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
-  const [backup, setBackup] = useState<"import" | "export" | null>(null);
+  const [backupOpen, setBackupOpen] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<HostView | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -113,7 +112,7 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    if (loading || dirtySettings || savingSettings || backup || modalOpen || installing) return;
+    if (loading || dirtySettings || savingSettings || backupOpen || modalOpen || installing) return;
     let timer: number | undefined;
     const onReturn = () => {
       window.clearTimeout(timer);
@@ -141,7 +140,7 @@ export const App: React.FC = () => {
       window.removeEventListener("blur", onLeave);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [loading, dirtySettings, savingSettings, backup, modalOpen, installing, snapshot?.settings.tray_mode]);
+  }, [loading, dirtySettings, savingSettings, backupOpen, modalOpen, installing, snapshot?.settings.tray_mode]);
 
   useEffect(() => {
     const mode: ThemeMode = snapshot?.settings.theme ?? "system";
@@ -216,30 +215,6 @@ export const App: React.FC = () => {
         nextVsc.is_bound
           ? "Bound to VS Code Remote-SSH. Future connections will auto-fill saved passwords."
           : "Restored original VS Code Remote-SSH settings."
-      );
-    } catch (err) {
-      showToast("err", String(err));
-    }
-  };
-
-  const handleSync = async () => {
-    try {
-      const msg = await api.syncConfig();
-      showToast("ok", msg);
-    } catch (err) {
-      showToast("err", String(err));
-    }
-  };
-
-  const handleImport = async () => {
-    try {
-      const count = await api.importSshConfig();
-      await refresh();
-      showToast(
-        "ok",
-        count > 0
-          ? `Imported ${count} host(s) from ~/.ssh/config`
-          : "No new hosts found in ~/.ssh/config"
       );
     } catch (err) {
       showToast("err", String(err));
@@ -584,11 +559,8 @@ export const App: React.FC = () => {
                     ? "Disable Keepalive"
                     : "Enable Keepalive"}
                 </button>
-                <button className="btn secondary" onClick={handleImport}>
-                  <Download size={15} /> Import ~/.ssh/config
-                </button>
-                <button className="btn secondary" onClick={handleSync}>
-                  <RefreshCw size={15} /> Sync Config
+                <button className="btn secondary" onClick={() => setBackupOpen(true)}>
+                  <RefreshCw size={15} /> Backup &amp; Sync
                 </button>
                 <button
                   className="btn primary"
@@ -709,13 +681,11 @@ export const App: React.FC = () => {
 
             {isTauriRuntime() && (
               <div className="card">
-                <h3>Backup &amp; transfer</h3>
-                <p className="muted">Export hosts and passwords after system verification. The file contains readable passwords. Private keys and app settings stay on this device.</p>
-                <div className="modal-footer">
-                  <button className="btn secondary" disabled={dirtySettings || savingSettings} onClick={() => setBackup("import")}>Import Backup</button>
-                  <button className="btn primary" onClick={() => setBackup("export")}>Export Backup</button>
-                </div>
-                {dirtySettings && <p className="muted">Save settings before importing.</p>}
+                <h3>Host backups</h3>
+                <p className="muted">Import and export backups with automatic SSH config sync.</p>
+                <button className="btn secondary" onClick={() => setBackupOpen(true)}>
+                  <RefreshCw size={15} /> Backup &amp; Sync
+                </button>
               </div>
             )}
 
@@ -982,7 +952,10 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {backup && <BackupDialog mode={backup} onClose={() => setBackup(null)} refresh={refresh} />}
+      {backupOpen && (
+        <BackupDialog onClose={() => setBackupOpen(false)} refresh={refresh}
+          canImport={!dirtySettings && !savingSettings} />
+      )}
       {modalOpen && (
         <HostModal
           initial={editingHost}

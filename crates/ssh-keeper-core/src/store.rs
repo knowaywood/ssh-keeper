@@ -6,6 +6,7 @@ use chrono::Utc;
 use directories::ProjectDirs;
 
 use crate::model::{AppSettings, AppState, HostProfile};
+use crate::ssh_config::{parse_ssh_config_hosts, sync_ssh_config};
 
 /// Manages persistent configuration (`config.json`) in the user's config directory.
 #[derive(Debug, Clone)]
@@ -98,6 +99,37 @@ impl ConfigStore {
         fs::rename(&tmp_path, &path)
             .with_context(|| format!("failed to atomically replace {}", path.display()))?;
         Ok(())
+    }
+
+    /// Serialize the snapshot and SSH write with edits and backup merges.
+    pub fn sync_hosts(&self, path: &Path) -> Result<usize> {
+        let _lock = self.lock("config.lock")?;
+        let state = self.load()?;
+        sync_ssh_config(path, &state.hosts, &state.settings.default_keepalive)?;
+        Ok(state.hosts.len())
+    }
+
+    /// Repair missing aliases from older imports without rewriting a working config on launch.
+    pub fn host_for_launch(&self, alias: &str, path: &Path) -> Result<HostProfile> {
+        let _lock = self.lock("config.lock")?;
+        let state = self.load()?;
+        let host = state
+            .hosts
+            .iter()
+            .find(|host| host.alias == alias)
+            .with_context(|| format!("Host not found: {alias}"))?;
+        let configured = match fs::read_to_string(path) {
+            Ok(text) => parse_ssh_config_hosts(&text)
+                .iter()
+                .any(|existing| existing.alias.eq_ignore_ascii_case(alias)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+        };
+        if !configured {
+            sync_ssh_config(path, &state.hosts, &state.settings.default_keepalive)
+                .with_context(|| format!("Could not sync {alias} to {}", path.display()))?;
+        }
+        Ok(host.clone())
     }
 
     pub fn upsert_host(&self, mut profile: HostProfile) -> Result<HostProfile> {

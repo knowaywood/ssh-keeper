@@ -67,9 +67,14 @@ let mockState: DashboardSnapshot = {
   },
 };
 
+export interface TransferResult {
+  message: string;
+  sync_error: string | null;
+}
+
 export const api = {
-  exportBackup: () => invoke<string>("export_backup"),
-  importBackup: (data: string, passphrase: string) => invoke<string>("import_backup", { data, passphrase }),
+  exportBackup: () => invoke<TransferResult>("export_backup"),
+  importBackup: (data: string, passphrase: string) => invoke<TransferResult>("import_backup", { data, passphrase }),
   async trayStartup(enabled?: boolean): Promise<boolean> {
     return invoke<boolean>("tray_startup", { enabled });
   },
