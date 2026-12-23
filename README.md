@@ -39,14 +39,14 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [SSH Keeper Preview 0.1.7-beta.4](https://github.com/knowaywood/ssh-keeper/releases/tag/android-v0.1.7-beta.4) installs alongside the original app with separate storage. [Setup and limitations](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.7/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
 
 ## Moving hosts and passwords between devices
 
-Encrypted backups require a desktop build from this revision or later. Desktop v0.1.6 does not support this format.
+Encrypted backups require SSH Keeper 0.1.7 or later. If you used SSH Keeper Preview, export your data from that app and import it into SSH Keeper before removing the preview.
 
 On Android use **Backup → Export** or **Backup → Import** on the English dashboard. The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop follow these steps.
 
