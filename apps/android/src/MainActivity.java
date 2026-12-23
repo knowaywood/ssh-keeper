@@ -191,8 +191,8 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     private boolean backupBusy;
 
     private void backupMenu() {
-        new AlertDialog.Builder(this).setTitle("Encrypted backup · .sshk")
-            .setMessage("Move hosts, notes and saved passwords between Android and desktop. Private keys, fingerprints and global settings stay on this device. Each password requires separate system verification.")
+        new AlertDialog.Builder(this).setTitle("Backup & transfer")
+            .setMessage("Import a desktop .sshk.json file or an encrypted .sshk backup. Android exports are encrypted. Each saved password requires device verification.")
             .setNegativeButton("Cancel", null)
             .setNeutralButton("Import", (d,w) -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_BACKUP))
@@ -274,7 +274,15 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                                 file.write(buffer, 0, n);
                             }
                         }
-                        plan = Backup.preview(Backup.open(file.toString("UTF-8"), pass), original);
+                        String text = file.toString("UTF-8");
+                        if (Backup.encrypted(text) && pass.length == 0) {
+                            runOnUiThread(() -> {
+                                stop(null);
+                                if (!isDestroyed() && !isFinishing()) backupPassword(source);
+                            });
+                            return;
+                        }
+                        plan = Backup.preview(Backup.open(text, pass), original);
                         Arrays.fill(pass, '\0');
                     }
                     runOnUiThread(this::confirm);
@@ -295,6 +303,8 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                 .append(". Canceling verification stops the entire transfer.\n");
             plan.accounts.forEach((key, h) -> list.append("\n").append(key)
                 .append(h.has("jump") ? " via " + h.optString("jump") : ""));
+            if (source != null && pass.length == 0)
+                list.insert(0, "This file contains readable passwords. Only import files you trust. Delete it after transfer.\n\n");
             new AlertDialog.Builder(MainActivity.this).setTitle(source == null ? "Confirm export" : "Confirm import")
                 .setMessage(list).setOnCancelListener(d -> stop(null)).setNegativeButton("Cancel", (d,w) -> stop(null))
                 .setPositiveButton("Continue", (d,w) -> {
@@ -370,7 +380,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             byte[] bytes = pendingBackup;
             pendingBackup = null;
             if (result == RESULT_OK && data != null && data.getData() != null) {
-                if (request == OPEN_BACKUP) backupPassword(data.getData());
+                if (request == OPEN_BACKUP) new Transfer(new char[0], data.getData()).prepare();
                 else if (bytes != null) writeBackup(data.getData(), bytes);
                 else message("Backup interrupted. Export again.");
             }

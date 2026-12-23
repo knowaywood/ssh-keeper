@@ -42,8 +42,17 @@ final class Backup {
         } finally { Arrays.fill(plain, (byte) 0); }
     }
 
+    static boolean encrypted(String text) { return text.startsWith(PREFIX); }
+
     static JSONArray open(String text, char[] pass) throws Exception {
-        if (text.length() > LIMIT || !text.startsWith(PREFIX)) throw new IOException();
+        if (text.length() > LIMIT) throw new IOException();
+        if (!encrypted(text)) {
+            JSONObject backup = new JSONObject(text);
+            if (!"SSH-KEEPER-PLAIN-1".equals(backup.getString("format"))) throw new IOException();
+            JSONArray entries = backup.getJSONArray("entries");
+            if (entries.length() == 0) throw new IOException();
+            return entries;
+        }
         byte[] data = Base64.getDecoder().decode(text.substring(PREFIX.length()));
         if (data.length < 44) throw new IOException();
         byte[] plain = cipher(Cipher.DECRYPT_MODE, pass, data).doFinal(data, 28, data.length - 28);

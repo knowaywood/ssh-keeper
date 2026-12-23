@@ -68,7 +68,7 @@ let mockState: DashboardSnapshot = {
 };
 
 export const api = {
-  exportBackup: (passphrase: string) => invoke<string>("export_backup", { passphrase }),
+  exportBackup: () => invoke<string>("export_backup"),
   importBackup: (data: string, passphrase: string) => invoke<string>("import_backup", { data, passphrase }),
   async trayStartup(enabled?: boolean): Promise<boolean> {
     return invoke<boolean>("tray_startup", { enabled });

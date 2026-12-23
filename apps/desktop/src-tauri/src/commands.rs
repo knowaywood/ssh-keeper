@@ -590,20 +590,20 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn export_backup(app: tauri::AppHandle, passphrase: String) -> Result<String, String> {
+pub async fn export_backup(app: tauri::AppHandle) -> Result<String, String> {
     use std::io::Write;
     use tauri::Manager;
     let dir = app.path().download_dir().map_err(map_err)?;
     tauri::async_runtime::spawn_blocking(move || {
         let store = ConfigStore::default_store().map_err(map_err)?;
-        let data = ssh_keeper_core::backup::export(&store, &passphrase).map_err(map_err)?;
+        let data = ssh_keeper_core::backup::export(&store).map_err(map_err)?;
         fs::create_dir_all(&dir).map_err(map_err)?;
-        let path = dir.join(format!("ssh-keeper-{}.sshk", Utc::now().format("%Y%m%d-%H%M%S")));
+        let path = dir.join(format!("ssh-keeper-{}.sshk.json", Utc::now().format("%Y%m%d-%H%M%S")));
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(map_err)?;
-        file.write_all(data.as_bytes()).map_err(map_err)?;
+        file.write_all(&data).map_err(map_err)?;
         file.as_file().sync_all().map_err(map_err)?;
         file.persist_noclobber(&path).map_err(map_err)?;
-        Ok(format!("Backup saved to {}", path.display()))
+        Ok(format!("Unencrypted backup saved to {}. Delete it after transfer.", path.display()))
     })
     .await
     .map_err(map_err)?

@@ -67,6 +67,39 @@ addEventListener("load", async () => {
       search("alice");
       await pause();
       check(cards().length === 1,"restore");
+      window.__TAURI_INTERNALS__ = {invoke: async (cmd,args) => {
+        if (cmd === "get_dashboard") throw Error("no refresh in preview");
+        calls.push({cmd,args});
+        return "Saved";
+      }};
+      const click = async label => {
+        [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label).click();
+        await pause();
+      };
+      await click("Keepalive & Security");
+      await click("Export Backup");
+      const password = () => document.querySelector('.modal input[type=password]');
+      check(!password() && document.querySelector(".modal").textContent.includes("Anyone with this file"),"plaintext warning");
+      await click("Verify & Export");
+      check(calls.some(c => c.cmd === "export_backup" && !c.args?.passphrase),"system verification only");
+      await click("Done");
+      await click("Import Backup");
+      const choose = async (name, data) => {
+        const input = document.querySelector('.modal input[type=file]');
+        const files = new DataTransfer();
+        files.items.add(new File([data], name));
+        input.files = files.files;
+        input.dispatchEvent(new Event("change", {bubbles:true}));
+        await pause();
+        for (let i = 0; input.disabled && i < 5; i++) await pause();
+      };
+      await choose("old.sshk","SSH-KEEPER-1:example");
+      check(password(),"legacy passphrase");
+      await choose("new.sshk.json",'{"format":"SSH-KEEPER-PLAIN-1"}');
+      check(!password(),"no passphrase for JSON");
+      await click("Import");
+      for (let i = 0; !calls.some(c => c.cmd === "import_backup") && i < 6; i++) await pause();
+      check(calls.some(c => c.cmd === "import_backup" && c.args.passphrase === ""),"direct import " + JSON.stringify(calls) + " " + document.querySelector(".modal")?.innerText);
     }
     document.body.dataset.result = "pass";
   } catch(e) { document.body.dataset.result = e.message; }
@@ -76,7 +109,7 @@ for run in android:320 android:360 android:412 desktop:1080; do
   echo "$run"
   "${CHROME:-google-chrome}" --headless --disable-gpu --disable-background-networking \
     --user-data-dir="$tmp/profile" --allow-file-access-from-files --window-size="${run#*:},780" \
-    --virtual-time-budget=4000 --dump-dom "file://$tmp/${run%:*}/index.html" >"$tmp/render.html"
+    --virtual-time-budget=6500 --dump-dom "file://$tmp/${run%:*}/index.html" >"$tmp/render.html"
   grep -o '<body[^>]*>' "$tmp/render.html"
   grep -q 'data-result="pass"' "$tmp/render.html"
 done

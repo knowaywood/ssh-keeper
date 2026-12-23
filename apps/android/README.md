@@ -26,7 +26,9 @@ For an unsaved password, check **Save password after successful login** to authe
 
 ## Encrypted backup
 
-Choose **Backup → Export** on Android or **Keepalive & Security → Export Backup** on desktop. Use a unique passphrase of at least 12 characters and store it separately. Transfer the encrypted `.sshk` file (up to 16 MiB) privately. On the other device, choose **Backup → Import** or **Import Backup** and enter the same passphrase.
+Choose **Backup → Import** to open a desktop `.sshk.json` file directly. Anyone with that file can read its SSH passwords. Delete the file after transfer.
+
+For encrypted backups, choose **Backup → Export** on Android. Use a unique passphrase of at least 12 characters and store it separately. Transfer the encrypted `.sshk` file (up to 16 MiB) privately. On the other device, choose **Backup → Import** or **Import Backup** and enter the same passphrase.
 
 Android asks for a biometric or device credential check for each password that it reads or saves. Exports without passwords also require verification. Canceling verification discards staged changes. Review the account list before confirming. Only use backups you trust.
 

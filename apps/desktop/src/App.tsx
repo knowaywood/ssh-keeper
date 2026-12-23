@@ -709,8 +709,8 @@ export const App: React.FC = () => {
 
             {isTauriRuntime() && (
               <div className="card">
-                <h3>Encrypted backup</h3>
-                <p className="muted">Move hosts and saved passwords between computers. Private key files and app settings stay on this device.</p>
+                <h3>Backup &amp; transfer</h3>
+                <p className="muted">Export hosts and passwords after system verification. The file contains readable passwords. Private keys and app settings stay on this device.</p>
                 <div className="modal-footer">
                   <button className="btn secondary" disabled={dirtySettings || savingSettings} onClick={() => setBackup("import")}>Import Backup</button>
                   <button className="btn primary" onClick={() => setBackup("export")}>Export Backup</button>

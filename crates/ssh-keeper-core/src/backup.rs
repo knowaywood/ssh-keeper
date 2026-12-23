@@ -37,20 +37,32 @@ fn cipher(passphrase: &str, salt: &[u8]) -> Aes256Gcm {
     Aes256Gcm::new((&*key).into())
 }
 
-pub fn export(store: &ConfigStore, passphrase: &str) -> Result<String> {
-    export_verified(store, passphrase, verify_os_user)
+#[derive(Serialize, Deserialize)]
+struct PlainBackup {
+    format: String,
+    entries: Vec<Entry>,
+}
+const PLAIN_FORMAT: &str = "SSH-KEEPER-PLAIN-1";
+
+pub fn export(store: &ConfigStore) -> Result<Zeroizing<Vec<u8>>> {
+    export_verified(store, verify_os_user)
 }
 
 fn export_verified(
     store: &ConfigStore,
-    passphrase: &str,
     verify: impl FnOnce(&str) -> Result<()>,
-) -> Result<String> {
-    ensure!(
-        passphrase.trim().chars().count() >= 12,
-        "Use at least 12 characters for the backup passphrase"
-    );
-    verify("Authenticate to export all SSH Keeper hosts and saved passwords")?;
+) -> Result<Zeroizing<Vec<u8>>> {
+    verify("Export all SSH Keeper hosts and passwords to an unencrypted file")?;
+    let backup = PlainBackup {
+        format: PLAIN_FORMAT.into(),
+        entries: read_entries(store)?,
+    };
+    let data = Zeroizing::new(serde_json::to_vec_pretty(&backup)?);
+    ensure!(data.len() <= LIMIT, "Backup exceeds 16 MiB");
+    Ok(data)
+}
+
+fn read_entries(store: &ConfigStore) -> Result<Vec<Entry>> {
     let _lock = store.lock("config.lock")?;
     let state = store.load()?;
     ensure!(!state.hosts.is_empty(), "No hosts to export");
@@ -68,7 +80,13 @@ fn export_verified(
             paused: gate.is_paused(),
         });
     }
-    let bytes = Zeroizing::new(serde_json::to_vec(&entries)?);
+    Ok(entries)
+}
+
+// Generate legacy fixtures for the encrypted Android and desktop import tests.
+#[cfg(test)]
+fn legacy_fixture(store: &ConfigStore, passphrase: &str) -> Result<String> {
+    let bytes = Zeroizing::new(serde_json::to_vec(&read_entries(store)?)?);
     let mut data = rand::random::<[u8; 28]>().to_vec();
     let ciphertext = cipher(passphrase, &data[..16])
         .encrypt(Nonce::from_slice(&data[16..]), bytes.as_slice())
@@ -105,6 +123,21 @@ fn validate(host: &HostProfile) -> Result<()> {
 
 pub fn import(store: &ConfigStore, encoded: &str, passphrase: &str) -> Result<String> {
     ensure!(encoded.len() <= LIMIT, "Backup exceeds 16 MiB");
+    let entries = if encoded.starts_with(PREFIX) {
+        decrypt_legacy(encoded, passphrase)?
+    } else {
+        let backup: PlainBackup =
+            serde_json::from_str(encoded).map_err(|_| anyhow!("Invalid SSH Keeper backup"))?;
+        ensure!(
+            backup.format == PLAIN_FORMAT,
+            "Unsupported SSH Keeper backup"
+        );
+        backup.entries
+    };
+    merge(store, entries)
+}
+
+fn decrypt_legacy(encoded: &str, passphrase: &str) -> Result<Vec<Entry>> {
     let data = STANDARD
         .decode(
             encoded
@@ -120,6 +153,10 @@ pub fn import(store: &ConfigStore, encoded: &str, passphrase: &str) -> Result<St
     );
     let entries: Vec<Entry> =
         serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid backup contents"))?;
+    Ok(entries)
+}
+
+fn merge(store: &ConfigStore, entries: Vec<Entry>) -> Result<String> {
     ensure!(!entries.is_empty(), "Empty backup");
     for entry in &entries {
         validate(&entry.host)?;
@@ -202,8 +239,13 @@ mod tests {
         third.alias = "key-only".into();
         third.hostname = "example.net".into();
         source.upsert_host(third.clone())?;
-        assert!(export_verified(&source, phrase, |_| anyhow::bail!("cancelled")).is_err());
-        let data = export_verified(&source, phrase, |_| Ok(()))?;
+        assert!(export_verified(&source, |_| anyhow::bail!("cancelled")).is_err());
+        let plain = export_verified(&source, |_| Ok(()))?;
+        let text = std::str::from_utf8(&plain)?;
+        assert!(text.contains("secret-value"));
+        assert!(import(&target, &text.replace(PLAIN_FORMAT, "unknown"), "").is_err());
+        assert!(import(&target, &text[..text.len() - 1], "").is_err());
+        let data = legacy_fixture(&source, phrase)?;
         assert!(!data.contains("secret-value") && !data.contains("example.org"));
         assert!(import(&target, &data, "wrong password").is_err());
         let mut damaged = data.clone();
@@ -214,7 +256,8 @@ mod tests {
         second.notes = Some("local".into());
         target.upsert_host(second.clone())?;
         other.set_password(&second.credential_key(), "local")?;
-        import(&target, &data, phrase)?;
+        import(&target, text, "")?;
+        assert_eq!(other.get_password(&key)?.as_deref(), Some("secret-value"));
         import(&target, &data, phrase)?;
         assert_eq!(target.load()?.hosts.len(), 3);
         assert_eq!(
@@ -263,9 +306,10 @@ mod tests {
             }
             vault.restore_password(key, "假密码🔑", true)?;
             std::fs::write(
-                path.join("desktop.sshk"),
-                export_verified(&store, phrase, |_| Ok(()))?,
+                path.join("desktop.sshk.json"),
+                &*export_verified(&store, |_| Ok(()))?,
             )?;
+            std::fs::write(path.join("desktop.sshk"), legacy_fixture(&store, phrase)?)?;
         }
         Ok(())
     }

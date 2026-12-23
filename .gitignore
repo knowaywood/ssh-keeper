@@ -13,3 +13,4 @@ Cargo.lock
 /apps/android/src-tauri/gen
 /apps/android/.gradle
 /apps/android/build
+*.sshk.json

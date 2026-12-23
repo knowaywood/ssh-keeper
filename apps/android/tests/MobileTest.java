@@ -284,6 +284,12 @@ public class MobileTest {
         assertEquals("假密码🔑", plan.secrets.get(key).getString("password"));
         assertTrue(plan.secrets.get(key).getBoolean("paused"));
         if (dir != null) {
+            String plain = java.nio.file.Files.readString(java.nio.file.Paths.get(dir, "desktop.sshk.json"));
+            assertFalse(Backup.encrypted(plain));
+            Backup direct = Backup.preview(Backup.open(plain, new char[0]), Collections.emptyMap());
+            assertEquals("假密码🔑", direct.secrets.get(key).getString("password"));
+            assertTrue(direct.secrets.get(key).getBoolean("paused"));
+            assertEquals("alice@relay.example.org:22", direct.accounts.get(key).getString("jump"));
             assertEquals("alice@relay.example.org:22", plan.accounts.get(key).getString("jump"));
             Map<String, String> records = new HashMap<>();
             plan.accounts.forEach((id, h) -> records.put(id, h.toString()));
