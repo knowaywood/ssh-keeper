@@ -361,6 +361,13 @@ impl ConfigStore {
 
 // Replace only the host component of each [user@]host[:port] hop.
 fn rename_jump(jump: &str, old: &str, new: &str) -> String {
+    map_jump(jump, |host| host.eq_ignore_ascii_case(old).then_some(new))
+}
+
+pub(crate) fn map_jump<'a>(
+    jump: &str,
+    mut replacement: impl FnMut(&str) -> Option<&'a str>,
+) -> String {
     if jump.eq_ignore_ascii_case("none") {
         return jump.to_owned();
     }
@@ -372,7 +379,7 @@ fn rename_jump(jump: &str, old: &str, new: &str) -> String {
                 .rsplit_once(':')
                 .filter(|(name, port)| !name.contains(':') && port.parse::<u16>().is_ok())
                 .map_or(address, |(name, _)| name);
-            if host.eq_ignore_ascii_case(old) {
+            if let Some(new) = replacement(host) {
                 let prefix = &hop[..hop.len() - address.len()];
                 format!("{prefix}{new}{}", &address[host.len()..])
             } else {

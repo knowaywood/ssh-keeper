@@ -39,7 +39,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.12/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.13/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
@@ -64,6 +64,8 @@ Since v0.1.11, **Export Backup** uses your current system account by default. Ch
 To transfer private keys or settings, enable **Use encrypted migration (.sshk)**. Select individual categories or **Select all for migration**, set a separate passphrase of at least 12 characters and choose **Verify & Export**. Keep the passphrase separate from the file. Existing encrypted backups, including those from v0.1.10, still require their original passphrase.
 
 On the destination desktop, choose **Import Backup**, select a trusted file and enter the backup passphrase if prompted. Choose **Preview Import**, review the accounts, key paths, host trust and settings, then select **Import & Sync**. Check the summary for unresolved key paths, skipped records and any manual files to review. The importer checks local files without connecting to servers.
+
+If a backup uses a different alias for an existing desktop connection, **Preview Import** compares hostname, username, port and jump route. **Keep local alias** is the default. **Use backup alias** renames the local profile and updates managed jump references. **Keep both** adds the backup profile separately. The two aliases share the saved password for that account. Different ports, users or jump routes remain separate. A first restore into an empty list preserves all distinct aliases in the backup.
 
 **SSH keys** are opt-in. Explicit `IdentityFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
 

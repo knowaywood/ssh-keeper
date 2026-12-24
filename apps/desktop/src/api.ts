@@ -73,6 +73,7 @@ export interface TransferResult {
 }
 
 export interface BackupPreview {
+  duplicates: { incoming: string; local: string; account: string; jump: string | null }[];
   new_hosts: string[];
   matching: string[];
   conflicts: string[];

@@ -10,8 +10,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod keys;
 mod migration;
+use crate::store::map_jump;
 use migration::Extras;
-pub use migration::{ExportOptions, ImportOptions, Preview};
+pub use migration::{Duplicate, ExportOptions, ImportOptions, Preview};
 
 const PREFIX: &str = "SSH-KEEPER-1:";
 const LIMIT: usize = 16 * 1024 * 1024;
@@ -278,11 +279,12 @@ fn preview_entries(
     let state = store.load()?;
     let actions = plan(entries, &state, home)?;
     let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
-    summarize(&vault, entries, &actions, home)
+    summarize(&vault, &state, entries, &actions, home)
 }
 
 fn summarize(
     vault: &PasswordVault,
+    state: &crate::AppState,
     entries: &[Entry],
     actions: &[Action],
     home: &std::path::Path,
@@ -298,7 +300,16 @@ fn summarize(
                 continue;
             }
             Action::New => result.new_hosts.push(alias),
-            Action::Existing(_, missing) => {
+            Action::Existing(idx, missing) => {
+                let local = &state.hosts[*idx];
+                if !local.alias.eq_ignore_ascii_case(&alias) {
+                    result.duplicates.push(Duplicate {
+                        incoming: alias.clone(),
+                        local: local.alias.clone(),
+                        account: local.credential_key(),
+                        jump: local.proxy_jump.clone(),
+                    });
+                }
                 result.matching.push(alias.clone());
                 if entry.identity.is_some() {
                     if *missing {
@@ -357,8 +368,7 @@ fn plan(entries: &[Entry], state: &crate::AppState, home: &std::path::Path) -> R
         .enumerate()
         .map(|(i, h)| (h.alias.to_ascii_lowercase(), i))
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut actions = Vec::new();
+    let mut incoming = HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
         validate(&entry.host)?;
         ensure!(
@@ -382,50 +392,92 @@ fn plan(entries: &[Entry], state: &crate::AppState, home: &std::path::Path) -> R
         }
         let alias = entry.host.alias.to_ascii_lowercase();
         ensure!(
-            seen.insert(alias.clone()),
+            incoming.insert(alias, i).is_none(),
             "Duplicate alias in backup: {}",
             entry.host.alias
         );
-        actions.push(match aliases.get(&alias) {
-            None => Action::New,
-            Some(&idx) => {
-                let host = &state.hosts[idx];
-                if host.credential_key() != entry.host.credential_key()
-                    || host.proxy_jump != entry.host.proxy_jump
-                {
-                    Action::Conflict
-                } else {
-                    Action::Existing(
-                        idx,
-                        entry.identity.is_some()
-                            && keys::missing(host.identity_file.as_deref(), home)?,
-                    )
+    }
+
+    // Only compare with pre-existing profiles. A first restore must preserve
+    // multiple intentional aliases in the same archive.
+    let mut routes = HashMap::new();
+    for (idx, host) in state.hosts.iter().enumerate() {
+        routes
+            .entry((
+                host.hostname.as_str(),
+                host.user.as_str(),
+                host.port,
+                host.proxy_jump.as_deref(),
+            ))
+            .or_insert(idx);
+    }
+
+    // Resolve gateways first, even when the backup lists them after clients.
+    // Conflicting and cyclic dependencies stay blocked.
+    let mut dependents = vec![Vec::new(); entries.len()];
+    let mut waiting = vec![0; entries.len()];
+    let mut ready = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if let Some(jump) = &entry.host.proxy_jump {
+            map_jump(jump, |alias| {
+                if let Some(&parent) = incoming.get(&alias.to_ascii_lowercase()) {
+                    dependents[parent].push(i);
+                    waiting[i] += 1;
                 }
-            }
-        });
-    }
-    // A conflicting gateway must not silently redirect a newly imported route.
-    let mut blocked = std::collections::HashSet::new();
-    for (entry, action) in entries.iter().zip(&actions) {
-        if matches!(action, Action::Conflict) {
-            blocked.insert(entry.host.alias.to_ascii_lowercase());
+                None
+            });
+        }
+        if waiting[i] == 0 {
+            ready.push(i);
         }
     }
-    while !blocked.is_empty() {
-        let before = blocked.len();
-        for (entry, action) in entries.iter().zip(&mut actions) {
-            if entry.host.proxy_jump.as_deref().is_some_and(|jump| {
-                jump.split(',').any(|hop| {
-                    let host = hop.rsplit('@').next().unwrap().trim_start_matches("ssh://");
-                    blocked.contains(&host.split(':').next().unwrap().to_ascii_lowercase())
-                })
-            }) {
-                *action = Action::Conflict;
-                blocked.insert(entry.host.alias.to_ascii_lowercase());
+    let mut actions: Vec<_> = entries.iter().map(|_| Action::Conflict).collect();
+    let mut resolved = HashMap::new();
+    while let Some(i) = ready.pop() {
+        let entry = &entries[i];
+        let host = &entry.host;
+        let alias = host.alias.to_ascii_lowercase();
+        let jump = host
+            .proxy_jump
+            .as_ref()
+            .map(|j| map_jump(j, |name| resolved.get(&name.to_ascii_lowercase()).copied()));
+        let idx = if let Some(&idx) = aliases.get(&alias) {
+            let local = &state.hosts[idx];
+            if local.hostname != host.hostname
+                || local.user != host.user
+                || local.port != host.port
+                || (local.proxy_jump != host.proxy_jump && local.proxy_jump != jump)
+            {
+                continue;
             }
-        }
-        if blocked.len() == before {
-            break;
+            Some(idx)
+        } else {
+            routes
+                .get(&(
+                    host.hostname.as_str(),
+                    host.user.as_str(),
+                    host.port,
+                    jump.as_deref(),
+                ))
+                .copied()
+        };
+        actions[i] = if let Some(idx) = idx {
+            let local = &state.hosts[idx];
+            if !local.alias.eq_ignore_ascii_case(&host.alias) {
+                resolved.insert(alias, local.alias.as_str());
+            }
+            Action::Existing(
+                idx,
+                entry.identity.is_some() && keys::missing(local.identity_file.as_deref(), home)?,
+            )
+        } else {
+            Action::New
+        };
+        for &child in &dependents[i] {
+            waiting[child] -= 1;
+            if waiting[child] == 0 {
+                ready.push(child);
+            }
         }
     }
     Ok(actions)
@@ -435,27 +487,115 @@ fn merge(store: &ConfigStore, entries: Vec<Entry>, home: &std::path::Path) -> Re
     apply(store, entries, home, &ImportOptions::default(), None)
 }
 
+fn apply_alias_choices(
+    state: &mut crate::AppState,
+    entries: &mut [Entry],
+    actions: &mut [Action],
+    options: &ImportOptions,
+) -> Result<usize> {
+    // Choices reference incoming aliases only. Recompute their local targets
+    // under the same lock as the preview check, never trust a client index.
+    let mut choices = HashMap::new();
+    for (names, both) in [
+        (&options.use_backup_alias, false),
+        (&options.keep_both, true),
+    ] {
+        for name in names {
+            ensure!(
+                choices.insert(name.as_str(), both).is_none(),
+                "Conflicting choices for {name}"
+            );
+        }
+    }
+    let mut renamed = HashMap::new();
+    for (entry, action) in entries.iter().zip(actions.iter_mut()) {
+        let Action::Existing(idx, _) = action else {
+            continue;
+        };
+        let local = &state.hosts[*idx].alias;
+        let name = &entry.host.alias;
+        if name.eq_ignore_ascii_case(local) {
+            continue;
+        }
+        match choices.remove(name.as_str()) {
+            Some(true) => *action = Action::New,
+            Some(false) => {
+                ensure!(
+                    !name.contains([',', '@', '=', '\\']),
+                    "Invalid alias {name}"
+                );
+                ensure!(
+                    renamed
+                        .insert(local.to_ascii_lowercase(), name.clone())
+                        .is_none(),
+                    "Select only one replacement alias for {local}."
+                );
+            }
+            None => {}
+        }
+    }
+    ensure!(
+        choices.is_empty(),
+        "Invalid alias choice. Review the import again."
+    );
+    for host in &mut state.hosts {
+        if let Some(name) = renamed.get(&host.alias.to_ascii_lowercase()) {
+            host.alias = name.to_string();
+            host.updated_at = chrono::Utc::now();
+        }
+        if let Some(jump) = &mut host.proxy_jump {
+            let next = map_jump(jump, |name| {
+                renamed.get(&name.to_ascii_lowercase()).map(String::as_str)
+            });
+            if next != *jump {
+                *jump = next;
+                host.updated_at = chrono::Utc::now();
+            }
+        }
+    }
+    let mut redirects = renamed.clone();
+    for (entry, action) in entries.iter().zip(actions.iter()) {
+        if let Action::Existing(idx, _) = action {
+            redirects.insert(
+                entry.host.alias.to_ascii_lowercase(),
+                state.hosts[*idx].alias.clone(),
+            );
+        }
+    }
+    for (entry, action) in entries.iter_mut().zip(actions) {
+        if let (Action::New, Some(jump)) = (action, &mut entry.host.proxy_jump) {
+            *jump = map_jump(jump, |name| {
+                redirects
+                    .get(&name.to_ascii_lowercase())
+                    .map(String::as_str)
+            });
+        }
+    }
+    Ok(renamed.len())
+}
+
 fn apply(
     store: &ConfigStore,
-    entries: Vec<Entry>,
+    mut entries: Vec<Entry>,
     home: &std::path::Path,
     options: &ImportOptions,
     reviewed: Option<&Preview>,
 ) -> Result<String> {
     let _lock = store.lock("config.lock")?;
     let mut state = store.load()?;
-    let actions = plan(&entries, &state, home)?;
+    let mut actions = plan(&entries, &state, home)?;
     let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
     if let Some(reviewed) = reviewed {
         ensure!(
-            summarize(&vault, &entries, &actions, home)? == *reviewed,
+            summarize(&vault, &state, &entries, &actions, home)? == *reviewed,
             "Local data changed after preview. Review the import again."
         );
     }
+    let renamed = apply_alias_choices(&mut state, &mut entries, &mut actions, options)?;
     let before = state.hosts.len();
     let mut credentials = HashMap::new();
     let mut keys = keys::Restore::default();
-    let mut updated = 0;
+    let mut updated = std::collections::HashSet::new();
     let mut conflicts = 0;
     let mut imported = Vec::new();
     for (i, (entry, action)) in entries.iter().zip(actions).enumerate() {
@@ -468,12 +608,13 @@ fn apply(
                 imported.push(idx);
                 let host = &mut state.hosts[idx];
                 if entry.identity.is_some()
+                    && !updated.contains(&idx)
                     && ((missing && !options.skip_repairs)
                         || options.switch_keys.contains(&entry.host.alias))
                 {
                     host.identity_file = Some(keys.restore(&entries, i, home)?);
                     host.updated_at = chrono::Utc::now();
-                    updated += 1;
+                    updated.insert(idx);
                 }
             }
             Action::New => {
@@ -491,13 +632,14 @@ fn apply(
             }
         }
     }
+    let updated = updated.len();
     let added = state.hosts.len() - before;
     let extras = entries[0].desktop.as_ref();
     let previous = state.settings.clone();
     if let Some(extra) = extras {
         extra.apply(options, &mut state.settings);
     }
-    if added + updated > 0 || previous != state.settings {
+    if added + updated > 0 || renamed > 0 || previous != state.settings {
         store.save(&state)?;
     }
     let key_count = keys.commit();
@@ -510,6 +652,9 @@ fn apply(
         }
     }
     let mut message = format!("Added {added} hosts, updated keys on {updated} existing hosts, restored {restored} passwords and {key_count} SSH keys. Skipped {conflicts} conflicting hosts.");
+    if renamed > 0 {
+        message += &format!(" Renamed {renamed} hosts.");
+    }
     if previous != state.settings {
         message += " Settings updated.";
     }
@@ -657,6 +802,24 @@ mod tests {
         let before = fs::read_dir(&ssh)?.count();
         import_to(&target, &data, phrase, dest.path())?;
         assert_eq!(before, fs::read_dir(&ssh)?.count());
+
+        // A later backup still uses the old gateway name. Reuse the local key.
+        let mut gateway = target.find_host_by_alias("gateway")?.unwrap();
+        gateway.alias = "local-gateway".into();
+        target.save_host_edit(Some("gateway"), gateway)?;
+        let entries = decode(&data, phrase)?;
+        let preview = preview_entries(&target, &entries, dest.path())?;
+        assert_eq!(preview.duplicates[0].local, "local-gateway");
+        apply(
+            &target,
+            entries,
+            dest.path(),
+            &ImportOptions::default(),
+            Some(&preview),
+        )?;
+        assert!(target.find_host_by_alias("gateway")?.is_none());
+        assert_eq!(target.load()?.hosts.len(), 2);
+        assert_eq!(before, fs::read_dir(&ssh)?.count());
         Ok(())
     }
 
@@ -671,6 +834,102 @@ mod tests {
         }
         let err = export_verified(&store, |_| Ok(())).unwrap_err();
         assert!(err.to_string().contains("Duplicate alias 'LAB'"));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_alias_choices_preserve_credentials_and_jump_routes() -> Result<()> {
+        for choice in ["local", "rename", "both"] {
+            let dest = tempfile::tempdir()?;
+            let (store, vault) = setup(&dest);
+            let local: HostProfile = serde_json::from_value(serde_json::json!({
+                "alias":"gate","hostname":"example.org","user":"user","notes":"keep"
+            }))?;
+            let key = local.credential_key();
+            store.upsert_host(local)?;
+            vault.set_password(&key, "local")?;
+            store.upsert_host(serde_json::from_value(serde_json::json!({
+                "alias":"old","hostname":"192.0.2.1","user":"alice","proxy_jump":"other,ssh://user@GATE:22"
+            }))?)?;
+            let data = serde_json::json!({"format":PLAIN_FORMAT,"entries":[
+                {"host":{"alias":"new","hostname":"192.0.2.2","user":"alice","proxy_jump":"user@remote:22,other"},"paused":false},
+                {"host":{"alias":"remote","hostname":"example.org","user":"user"},"password":"incoming","paused":false}
+            ]}).to_string();
+            let entries = decode(&data, "")?;
+            let preview = preview_entries(&store, &entries, dest.path())?;
+            assert_eq!(preview.new_hosts, ["new"]);
+            assert_eq!(preview.matching, ["remote"]);
+            assert_eq!(preview.duplicates[0].local, "gate");
+            assert_eq!(preview.kept_passwords, 1);
+            let mut options = ImportOptions::default();
+            match choice {
+                "both" => options.keep_both.push("remote".into()),
+                "rename" => options.use_backup_alias.push("remote".into()),
+                _ => {}
+            }
+            apply(&store, entries, dest.path(), &options, Some(&preview))?;
+            let gateway = if choice == "rename" { "remote" } else { "gate" };
+            let hop = if choice == "local" { "gate" } else { "remote" };
+            assert_eq!(
+                store.find_host_by_alias(gateway)?.unwrap().notes.as_deref(),
+                Some("keep")
+            );
+            assert_eq!(
+                store
+                    .find_host_by_alias("new")?
+                    .unwrap()
+                    .proxy_jump
+                    .unwrap(),
+                format!("user@{hop}:22,other")
+            );
+            let old = store.find_host_by_alias("old")?.unwrap();
+            assert_eq!(
+                old.proxy_jump.unwrap(),
+                if choice == "rename" {
+                    "other,ssh://user@remote:22"
+                } else {
+                    "other,ssh://user@GATE:22"
+                }
+            );
+            assert_eq!(vault.get_password(&key)?.as_deref(), Some("local"));
+            let retry = preview_entries(&store, &decode(&data, "")?, dest.path())?;
+            assert!(retry.new_hosts.is_empty() && retry.conflicts.is_empty());
+            import_to(&store, &data, "", dest.path())?;
+            assert_eq!(
+                store.load()?.hosts.len(),
+                if choice == "both" { 4 } else { 3 }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_matching_checks_all_route_fields_and_rejects_stale_choices() -> Result<()> {
+        let dest = tempfile::tempdir()?;
+        let (store, _) = setup(&dest);
+        let mut local: HostProfile = serde_json::from_value(serde_json::json!({
+            "alias":"local","user":"alice","hostname":"127.0.0.1","port":6003,"proxy_jump":"gate"
+        }))?;
+        store.upsert_host(local.clone())?;
+        let entries: Vec<Entry> = serde_json::from_value(serde_json::json!([
+            {"host":{"alias":"copy","user":"alice","hostname":"127.0.0.1","port":6003,"proxy_jump":"gate"},"paused":false},
+            {"host":{"alias":"direct","user":"alice","hostname":"127.0.0.1","port":6003},"paused":false},
+            {"host":{"alias":"port","user":"alice","hostname":"127.0.0.1","port":6004,"proxy_jump":"gate"},"paused":false},
+            {"host":{"alias":"user","user":"bob","hostname":"127.0.0.1","port":6003,"proxy_jump":"gate"},"paused":false},
+            {"host":{"alias":"LOCAL","user":"bob","hostname":"other"},"paused":false}
+        ]))?;
+        let preview = preview_entries(&store, &entries, dest.path())?;
+        assert_eq!(preview.new_hosts, ["direct", "port", "user"]);
+        assert_eq!(preview.matching, ["copy"]);
+        assert_eq!(preview.conflicts, ["LOCAL"]);
+        let options = ImportOptions {
+            use_backup_alias: vec!["copy".into()],
+            ..Default::default()
+        };
+        local.alias = "changed".into();
+        store.save_host_edit(Some("local"), local)?;
+        assert!(apply(&store, entries, dest.path(), &options, Some(&preview)).is_err());
+        assert_eq!(store.load()?.hosts.len(), 1);
         Ok(())
     }
 

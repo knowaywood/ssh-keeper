@@ -40,6 +40,8 @@ pub struct ImportOptions {
     pub preferences: bool,
     pub manual: bool,
     pub switch_keys: Vec<String>,
+    pub use_backup_alias: Vec<String>,
+    pub keep_both: Vec<String>,
     pub skip_repairs: bool,
     pub skip_passwords: bool,
 }
@@ -354,8 +356,17 @@ pub(super) fn known_plan(local: &str, incoming: &str) -> (Vec<String>, usize) {
     (added, conflicts)
 }
 
+#[derive(Serialize, Deserialize, PartialEq)]
+pub struct Duplicate {
+    pub incoming: String,
+    pub local: String,
+    pub account: String,
+    pub jump: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Default)]
 pub struct Preview {
+    pub duplicates: Vec<Duplicate>,
     pub new_hosts: Vec<String>,
     pub matching: Vec<String>,
     pub conflicts: Vec<String>,

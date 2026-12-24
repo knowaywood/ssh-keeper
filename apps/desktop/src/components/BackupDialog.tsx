@@ -68,7 +68,11 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
         setArchive(text);
         return;
       } else {
+        const selected = (choice: string) => preview.duplicates
+          .filter((_, i) => values.get(`duplicate-${i}`) === choice)
+          .map(pair => pair.incoming);
         setResult(await api.importBackup(archive, passphrase, preview, {
+          use_backup_alias: selected("rename"), keep_both: selected("both"),
           defaults: values.has("defaults"), known_hosts: values.has("known_hosts"),
           keepalive: values.has("keepalive"), preferences: values.has("preferences"),
           manual: values.has("manual"), skip_repairs: !values.has("repairs"),
@@ -220,23 +224,51 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
 
 function ImportReview({ plan, busy }: { plan: BackupPreview; busy: boolean }) {
   const ka = plan.keepalive;
+  const [choices, setChoices] = useState(() => plan.duplicates.map(() => "local"));
+  const both = new Set(plan.duplicates.filter((_, i) => choices[i] === "both").map(d => d.incoming));
+  const newHosts = [...plan.new_hosts, ...both];
+  const matching = plan.matching.filter(alias => !both.has(alias));
+  const repairs = plan.repairs.filter(alias => !both.has(alias));
+  const existingKeys = plan.existing_keys.filter(alias => !both.has(alias));
+  const renamed = new Set(plan.duplicates.filter((_, i) => choices[i] === "rename").map(d => d.local));
   return (
     <>
       <div role="status">
-        <strong>{plan.new_hosts.length} new · {plan.matching.length} existing · {plan.conflicts.length} skipped</strong>
+        <strong>{newHosts.length} new · {matching.length} existing · {plan.conflicts.length} skipped</strong>
         <p className="muted">{plan.keys} hosts have bundled keys. {plan.kept_passwords} existing passwords will be kept.</p>
       </div>
-      {!!plan.new_hosts.length && <details><summary>New hosts</summary>{plan.new_hosts.join(", ")}</details>}
-      {!!plan.matching.length && <details><summary>Matching hosts</summary>{plan.matching.join(", ")}</details>}
+      {!!plan.duplicates.length && (
+        <fieldset className="backup-options" disabled={busy}>
+          <legend>Same connection, different aliases</legend>
+          <div className="muted">Choose an alias for each connection. Renaming keeps local settings and updates managed jump routes.</div>
+          {plan.duplicates.map(({ incoming, local, account, jump }, i) => (
+            <div className="field" key={incoming}>
+              <label htmlFor={`duplicate-${i}`}>{account}{jump && ` via ${jump}`}</label>
+              <div className="muted">Local <b>{local}</b> · Backup <b>{incoming}</b></div>
+              <select id={`duplicate-${i}`} name={`duplicate-${i}`} value={choices[i]}
+                onChange={event => {
+                  const choice = event.target.value;
+                  setChoices(current => current.map((v, index) => index === i ? choice : v));
+                }}>
+                <option value="local">Keep local alias</option>
+                <option value="rename" disabled={renamed.has(local) && choices[i] !== "rename"}>Use backup alias</option>
+                <option value="both">Keep both</option>
+              </select>
+            </div>
+          ))}
+        </fieldset>
+      )}
+      {!!newHosts.length && <details><summary>New hosts</summary>{newHosts.join(", ")}</details>}
+      {!!matching.length && <details><summary>Matching hosts</summary>{matching.join(", ")}</details>}
       {!!plan.conflicts.length && <div className="alert error">
         Skipping conflicting accounts or jump routes. {plan.conflicts.join(", ")}
       </div>}
       <fieldset className="backup-options" disabled={busy}>
         {plan.passwords > 0 && <label><input type="checkbox" name="passwords" defaultChecked />Restore {plan.passwords} missing passwords</label>}
-        {!!plan.repairs.length && <label><input type="checkbox" name="repairs" defaultChecked />Repair missing keys for {plan.repairs.join(", ")}</label>}
-        {!!plan.existing_keys.length && <details>
+        {!!repairs.length && <label><input type="checkbox" name="repairs" defaultChecked />Repair missing keys for {repairs.join(", ")}</label>}
+        {!!existingKeys.length && <details>
           <summary>Keep existing key paths or switch to restored copies</summary>
-          {plan.existing_keys.map(alias => <label key={alias}><input type="checkbox" name="switch_keys" value={alias} />Switch {alias} to the backup key</label>)}
+          {existingKeys.map(alias => <label key={alias}><input type="checkbox" name="switch_keys" value={alias} />Switch {alias} to the backup key</label>)}
         </details>}
         {!!plan.defaults.length && <label><input type="checkbox" name="defaults" defaultChecked />Install default keys in ~/.ssh ({plan.defaults.join(", ")})</label>}
         {!!plan.kept_defaults.length && <div>Keeping local key files for {plan.kept_defaults.join(", ")}</div>}

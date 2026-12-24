@@ -71,7 +71,9 @@ addEventListener("load", async () => {
         if (cmd === "get_dashboard") throw Error("no refresh in preview");
         calls.push({cmd,args});
         if (cmd === "export_backup") return {message:"Saved and synced",sync_error:null};
-        if (cmd === "preview_backup") return {new_hosts:["lab"],matching:[],conflicts:[],repairs:[],
+        if (cmd === "preview_backup") return {new_hosts:["lab"],matching:["work", "spare"],conflicts:[],repairs:[],
+          duplicates:[{local:"office",incoming:"work",account:"bob@host:22",jump:null},
+            {local:"relay",incoming:"spare",account:"alice@host:22",jump:"gateway"}],
           existing_keys:[],passwords:1,kept_passwords:0,keys:0,defaults:[],kept_defaults:[],
           known_add:0,known_skip:0,manual:[],keepalive:null,preferences:false};
         if (cmd === "import_backup") return {message:"Added 1 host",sync_error:"Config is read-only"};
@@ -119,9 +121,19 @@ addEventListener("load", async () => {
       await click("Preview Import");
       for (let i = 0; !document.querySelector(".modal [name=passwords]") && i < 12; i++) await pause();
       check(!calls.some(c=>c.cmd==="import_backup"),"preview cannot write");
+      const duplicates = document.querySelectorAll(".modal select[name^=duplicate-]");
+      check(duplicates.length === 2 && [...duplicates].every(s => s.value === "local"), "keep local by default");
+      for (const [i, value] of ["rename", "both"].entries()) {
+        duplicates[i].value = value;
+        duplicates[i].dispatchEvent(new Event("change", {bubbles:true}));
+      }
+      await pause();
+      check(document.querySelector(".modal").textContent.includes("2 new · 1 existing"), "live duplicate counts");
       await click("Import & Sync");
       for (let i = 0; !calls.some(c => c.cmd === "import_backup") && i < 6; i++) await pause();
       check(calls.some(c => c.cmd === "import_backup" && c.args.passphrase === ""), "direct import");
+      const choices = calls.find(c => c.cmd === "import_backup").args.options;
+      check(choices.use_backup_alias.join() === "work" && choices.keep_both.join() === "spare", "alias choices");
       check(document.querySelector(".modal").textContent.includes("Config is read-only"), "partial success");
       await click("Retry Sync");
       check(calls.filter(c => c.cmd === "import_backup").length === 1, "no duplicate import");
