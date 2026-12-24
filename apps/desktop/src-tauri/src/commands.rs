@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use ssh_keeper_core::launcher::{launch_in_terminal, launch_in_vscode, test_tcp_connection};
-use ssh_keeper_core::ssh_config::{default_ssh_config_path, parse_ssh_config_hosts};
+use ssh_keeper_core::ssh_config::default_ssh_config_path;
 use ssh_keeper_core::vscode::{
     bind_vscode_ssh, default_vscode_settings_path, get_vscode_ssh_path, unbind_vscode_ssh,
 };
@@ -34,6 +34,7 @@ pub struct DashboardSnapshot {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SaveHostRequest {
+    pub original_alias: Option<String>,
     pub alias: String,
     pub hostname: String,
     pub port: u16,
@@ -169,10 +170,7 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
             if let Ok(cfg_path) = default_ssh_config_path() {
                 if cfg_path.exists() {
                     if let Ok(content) = fs::read_to_string(&cfg_path) {
-                        let parsed = parse_ssh_config_hosts(&content);
-                        for h in parsed {
-                            let _ = store.upsert_host(h);
-                        }
+                        store.import_new_hosts(&content).map_err(map_err)?;
                     }
                 }
             }
@@ -212,8 +210,15 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
     })
 }
 
+#[derive(Serialize)]
+pub struct SavedHost {
+    #[serde(flatten)]
+    dashboard: DashboardSnapshot,
+    warning: Option<String>,
+}
+
 #[tauri::command]
-pub fn save_host(req: SaveHostRequest) -> Result<DashboardSnapshot, String> {
+pub fn save_host(req: SaveHostRequest) -> Result<SavedHost, String> {
     if req.alias.trim().is_empty() || req.hostname.trim().is_empty() || req.user.trim().is_empty() {
         return Err("Alias, hostname, and username are required".into());
     }
@@ -237,25 +242,34 @@ pub fn save_host(req: SaveHostRequest) -> Result<DashboardSnapshot, String> {
     };
 
     let cred_key = profile.credential_key();
-    store.upsert_host(profile).map_err(map_err)?;
+    store
+        .save_host_edit(req.original_alias.as_deref(), profile)
+        .map_err(map_err)?;
 
-    if req.clear_password {
-        vault
-            .delete_password(&cred_key)
-            .map_err(|err| format!("Host saved, but credential update failed: {err}"))?;
-    } else if let Some(pw) = req.password {
-        if !pw.is_empty() {
-            vault
-                .set_password(&cred_key, &pw)
-                .map_err(|err| format!("Host saved, but credential update failed: {err}"))?;
+    // The alias is already committed. Return the refreshed list even when a
+    // subsequent operation fails, so a retry never edits a stale alias.
+    let mut warnings = Vec::new();
+    let credential = if req.clear_password {
+        vault.delete_password(&cred_key)
+    } else if let Some(pw) = req.password.filter(|pw| !pw.is_empty()) {
+        vault.set_password(&cred_key, &pw).map(|_| ())
+    } else {
+        Ok(())
+    };
+    if let Err(err) = credential {
+        warnings.push(format!("Credential update failed: {err}"));
+    }
+    if req.auto_sync {
+        if let Err(err) = sync_store(&store) {
+            warnings.push(format!(
+                "SSH config sync failed: {err}. Retry with Sync Config."
+            ));
         }
     }
-
-    if req.auto_sync {
-        sync_store(&store)?;
-    }
-
-    get_dashboard()
+    Ok(SavedHost {
+        dashboard: get_dashboard()?,
+        warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+    })
 }
 
 #[tauri::command]
@@ -328,19 +342,7 @@ pub fn import_ssh_config() -> Result<usize, String> {
         return Err(format!("SSH config file not found: {}", cfg_path.display()));
     }
     let content = fs::read_to_string(&cfg_path).map_err(map_err)?;
-    let hosts = parse_ssh_config_hosts(&content);
-    let mut imported = 0usize;
-    for h in hosts {
-        if store
-            .find_host_by_alias(&h.alias)
-            .map_err(map_err)?
-            .is_none()
-        {
-            store.upsert_host(h).map_err(map_err)?;
-            imported += 1;
-        }
-    }
-    Ok(imported)
+    store.import_new_hosts(&content).map_err(map_err)
 }
 
 #[tauri::command]
@@ -595,26 +597,44 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn export_backup(app: tauri::AppHandle) -> Result<TransferResult, String> {
+pub async fn export_backup(
+    app: tauri::AppHandle,
+    options: Option<ssh_keeper_core::backup::ExportOptions>,
+    passphrase: String,
+) -> Result<TransferResult, String> {
     use std::io::Write;
     use tauri::Manager;
     let dir = app.path().download_dir().map_err(map_err)?;
     tauri::async_runtime::spawn_blocking(move || {
         let store = ConfigStore::default_store().map_err(map_err)?;
-        let data = ssh_keeper_core::backup::export(&store).map_err(map_err)?;
+        let encrypted = options.is_some();
+        let (data, count) = if let Some(options) = options {
+            ssh_keeper_core::backup::export_encrypted(&store, &passphrase, &options)
+                .map_err(|err| format!("{err:#}"))?
+        } else {
+            (ssh_keeper_core::backup::export(&store).map_err(map_err)?, 0)
+        };
+        let extension = if encrypted { "sshk" } else { "sshk.json" };
         fs::create_dir_all(&dir).map_err(map_err)?;
         let path = dir.join(format!(
-            "ssh-keeper-{}.sshk.json",
+            "ssh-keeper-{}.{extension}",
             Utc::now().format("%Y%m%d-%H%M%S")
         ));
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(map_err)?;
         file.write_all(&data).map_err(map_err)?;
         file.as_file().sync_all().map_err(map_err)?;
         file.persist_noclobber(&path).map_err(map_err)?;
-        let message = format!(
-            "Unencrypted backup saved to {}. Delete it after transfer.",
-            path.display()
-        );
+        let message = if encrypted {
+            format!(
+                "Encrypted backup with {count} SSH keys saved to {}.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Unencrypted backup saved to {}. Delete it after transfer.",
+                path.display()
+            )
+        };
         Ok(finish_transfer(&store, message))
     })
     .await
@@ -622,11 +642,35 @@ pub async fn export_backup(app: tauri::AppHandle) -> Result<TransferResult, Stri
 }
 
 #[tauri::command]
-pub async fn import_backup(data: String, passphrase: String) -> Result<TransferResult, String> {
+pub async fn preview_backup(
+    data: String,
+    passphrase: String,
+) -> Result<ssh_keeper_core::backup::Preview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = ConfigStore::default_store().map_err(map_err)?;
-        let message =
-            ssh_keeper_core::backup::import(&store, &data, &passphrase).map_err(map_err)?;
+        ssh_keeper_core::backup::preview(&store, &data, &passphrase).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn import_backup(
+    data: String,
+    passphrase: String,
+    options: ssh_keeper_core::backup::ImportOptions,
+    reviewed: ssh_keeper_core::backup::Preview,
+) -> Result<TransferResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::default_store().map_err(map_err)?;
+        let message = ssh_keeper_core::backup::import_selected(
+            &store,
+            &data,
+            &passphrase,
+            &options,
+            &reviewed,
+        )
+        .map_err(map_err)?;
         Ok(finish_transfer(&store, message))
     })
     .await

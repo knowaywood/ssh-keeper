@@ -13,8 +13,17 @@ use directories::BaseDirs;
 
 use crate::model::{HostProfile, KeepaliveConfig};
 
-const BLOCK_START: &str = "# >>> ssh-keeper managed start >>>";
-const BLOCK_END: &str = "# <<< ssh-keeper managed end <<<";
+pub(crate) const BLOCK_START: &str = "# >>> ssh-keeper managed start >>>";
+pub(crate) const BLOCK_END: &str = "# <<< ssh-keeper managed end <<<";
+
+#[cfg(feature = "desktop")]
+pub(crate) fn valid_config_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "*?!#\"'\x60$;&|<>".contains(c))
+}
 
 #[cfg(feature = "desktop")]
 /// Returns the default `~/.ssh/config` path.
@@ -38,7 +47,12 @@ pub fn render_managed_block(hosts: &[HostProfile], defaults: &KeepaliveConfig) -
         lines.push(format!("    Port {}", host.port));
         if let Some(ref key) = host.identity_file {
             if !key.trim().is_empty() {
-                lines.push(format!("    IdentityFile {}", key.trim()));
+                let key = unquote(key.trim());
+                if key.contains(char::is_whitespace) || key.contains('#') {
+                    lines.push(format!(r#"    IdentityFile "{key}""#));
+                } else {
+                    lines.push(format!("    IdentityFile {key}"));
+                }
             }
         }
         if let Some(ref jump) = host.proxy_jump {
@@ -256,7 +270,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
             None => continue,
         };
         match key.to_ascii_lowercase().as_str() {
-            "host" => {
+            "host" | "match" => {
                 flush(
                     &mut current_aliases,
                     &mut hostname,
@@ -269,7 +283,14 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
                     &mut tcp_keep_alive,
                     &mut results,
                 );
-                current_aliases = val.split_whitespace().map(|s| s.to_string()).collect();
+                if key.eq_ignore_ascii_case("host") {
+                    current_aliases = val
+                        .split_whitespace()
+                        .map(unquote)
+                        .filter(|alias| !alias.is_empty() && !alias.contains('"'))
+                        .map(str::to_owned)
+                        .collect();
+                }
             }
             "hostname" => hostname = Some(val.to_string()),
             "user" => user = Some(val.to_string()),
@@ -305,22 +326,38 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
     results
 }
 
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
 fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    if let Some((k, v)) = line.split_once('=') {
-        let k = k.trim();
-        let v = v.trim().trim_matches('"');
-        if !k.is_empty() && !v.is_empty() {
-            return Some((k, v));
+    let sep = line.find(|c: char| c == '=' || c.is_whitespace())?;
+    let key = &line[..sep];
+    let rest = line[sep..].trim_start();
+    let mut value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut token_start = true;
+    for (i, c) in value.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == '#' && !quoted && token_start {
+            value = value[..i].trim_end();
+            break;
         }
+        token_start = c.is_whitespace();
     }
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let k = parts.next()?.trim();
-    let v = parts.next()?.trim().trim_matches('"');
-    if !k.is_empty() && !v.is_empty() {
-        Some((k, v))
-    } else {
-        None
+    if !key.eq_ignore_ascii_case("host") {
+        value = unquote(value);
     }
+    (!key.is_empty() && !value.is_empty()).then_some((key, value))
 }
 
 #[cfg(test)]
@@ -370,7 +407,7 @@ mod tests {
             enabled: true,
             ..KeepaliveConfig::default()
         };
-        sync_ssh_config(&path, &[host.clone()], &enabled_ka).unwrap();
+        sync_ssh_config(&path, std::slice::from_ref(&host), &enabled_ka).unwrap();
         let content1 = fs::read_to_string(&path).unwrap();
         assert!(content1.contains("Host manual"));
         assert!(content1.contains("Host gpu-box"));
@@ -386,6 +423,36 @@ mod tests {
         assert!(!content2.contains("Port 2222"));
         assert!(!content2.contains("ServerAliveInterval"));
         assert!(content2.contains("Host manual"));
+    }
+
+    #[test]
+    fn comments_match_and_quoted_key_paths_round_trip() {
+        let hosts = parse_ssh_config_hosts(
+            r#"
+Host "一号机" lab # two names
+    HostName = server.example # primary
+    User alice # account
+    IdentityFile "~/.ssh/a # b=key" # comment
+Match user root
+    User wrong
+    Port 2022
+Host last
+    Port=2200 # alternate
+"#,
+        );
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts[0].alias, "一号机");
+        assert_eq!(hosts[1].alias, "lab");
+        assert_eq!(hosts[0].hostname, "server.example");
+        assert_eq!(hosts[0].user, "alice");
+        assert_eq!(hosts[0].port, 22);
+        assert_eq!(hosts[2].port, 2200);
+        let config = render_managed_block(&hosts, &KeepaliveConfig::default());
+        assert!(config.contains(r#"IdentityFile "~/.ssh/a # b=key""#));
+        assert_eq!(
+            parse_ssh_config_hosts(&config)[0].identity_file.as_deref(),
+            Some("~/.ssh/a # b=key")
+        );
     }
 
     #[test]

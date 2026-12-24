@@ -39,7 +39,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.9/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.10/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
@@ -48,18 +48,28 @@ On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install .
 
 Plain JSON transfers require SSH Keeper 0.1.8 or later on both devices. Version 0.1.7 only supports encrypted backups. If you used SSH Keeper Preview, export your data from that app and import it into SSH Keeper before removing the preview.
 
-On Android use **Backup → Export** or **Backup → Import** on the English dashboard. The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop, open **Backup & Sync** from **SSH Hosts** or **Keepalive & Security**.
+On Android use **Backup → Export** or **Backup → Import** on the English dashboard. The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop, open **Backup & Restore** from **SSH Hosts** or **Keepalive & Security**.
 
-1. On the source desktop, choose **Export Backup**. Select **Verify & Export** and complete system verification. The app writes a `.sshk.json` file to Downloads.
-2. **Anyone with this file can read all saved SSH passwords.** Transfer it privately and delete all copies after verifying the import.
-3. On the destination desktop, choose **Import Backup** in the same section. Select the file and choose **Import & Sync**. Only encrypted `.sshk` files prompt for a backup passphrase. Only import files you trust.
-4. Review jump hosts and key paths before connecting. Transfer any required private keys separately.
+1. On the source desktop, open **Export Backup**. Encryption is on by default. Choose **Select all for migration** to include private keys and manual configuration, or choose individual categories. Confirm a backup passphrase of at least 12 characters.
+2. Choose **Verify & Export** and complete system verification. The encrypted `.sshk` file goes to Downloads. Turning encryption off produces a legacy `.sshk.json` file with all saved passwords in plain text and no bundled keys or desktop settings. Transfer files privately and delete temporary copies after checking the import.
+3. On the destination desktop, open **Import Backup**, choose a trusted file and enter the backup passphrase if prompted. Choose **Preview Import**. Review the accounts, key paths, host trust and settings before selecting **Import & Sync**.
+4. Check the summary for unresolved key paths, skipped records and any manual files to review. The importer checks local files without connecting to servers.
+
+**SSH keys** are opt-in. Explicit `IdentityFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
+
+New hosts and matching accounts missing their key receive restored copies under a fresh `~/.ssh/ssh-keeper-*` directory. On Unix the directory has mode 0700 and keys have mode 0600. Select a matching host to switch to a separate restored key without overwriting its original. Default key installation skips a pair if either local file exists. Conflicting aliases and dependent jump routes are skipped. Existing passwords are preserved. Use updated desktop apps at both ends. Android and older clients ignore the extra desktop data.
+
+**Trusted hosts** can be restored to an empty `known_hosts` file. When merging with existing entries, the importer preserves local records, saves a copy before changes and skips conflicting or unverifiable records. Hashed names, wildcards and special markers can prevent automatic merging. Only import trust records from a verified source.
+
+**Manual configuration** is restored separately for review and is never automatically activated. The export strips the managed block and follows simple `Include` paths within `~/.ssh`, including a single filename wildcard such as `config.d/*.conf`. Review paths and commands before enabling manual directives on another device.
+
+**Settings** include global keepalive, theme, tray mode, automatic password recording and automatic acceptance of unknown hosts. If the backup enables automatic acceptance, restoring preferences requires an explicit selection. The vault backend, executable paths, startup registration and VS Code binding remain local.
 
 Desktop imports and exports automatically update the managed section of `~/.ssh/config`. Passwords are excluded from that file. If synchronization fails, **Retry Sync** repeats only the configuration write. Opening VS Code or Terminal from SSH Keeper also restores missing aliases from earlier imports.
 
-For local changes use **Backup & Sync → Import SSH Config** to read new hosts or **Sync Config** to refresh managed entries.
+For local changes use **Backup & Restore → Advanced SSH Config → Import SSH Config** to read new hosts or **Sync Config** to refresh managed entries.
 
-Backups include managed host profiles, saved passwords and paused autofill status. Global settings and private key contents stay local. Existing aliases are preserved. A matching account can receive a missing password, but existing passwords are never replaced. If a vault write fails, some hosts and passwords may already be imported. Resolve the vault error and retry.
+Managed host profiles are always included. Password transfers preserve paused autofill status. If a vault write fails, some hosts and passwords may already be imported. Resolve the vault error and retry.
 
 The encrypted v1 format uses PBKDF2-HMAC-SHA256 (600,000 iterations), a random salt and AES-256-GCM. Files are limited to 16 MiB.
 

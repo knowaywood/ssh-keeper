@@ -1,4 +1,4 @@
-//! Portable backups contain managed hosts and their credentials only.
+//! Portable backups. Optional desktop migration data lives on the first encrypted entry.
 use crate::{auth::AuthGate, verify_os_user, ConfigStore, HostProfile, PasswordVault};
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, num::NonZeroU32};
 use zeroize::{Zeroize, Zeroizing};
 
+mod keys;
+mod migration;
+use migration::Extras;
+pub use migration::{ExportOptions, ImportOptions, Preview};
+
 const PREFIX: &str = "SSH-KEEPER-1:";
 const LIMIT: usize = 16 * 1024 * 1024;
 
@@ -16,6 +21,10 @@ struct Entry {
     host: HostProfile,
     password: Option<String>,
     paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<keys::Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desktop: Option<Extras>,
 }
 
 impl Drop for Entry {
@@ -63,30 +72,116 @@ fn export_verified(
 }
 
 fn read_entries(store: &ConfigStore) -> Result<Vec<Entry>> {
+    Ok(snapshot(store, true)?.0)
+}
+
+fn snapshot(store: &ConfigStore, passwords: bool) -> Result<(Vec<Entry>, crate::AppSettings)> {
     let _lock = store.lock("config.lock")?;
     let state = store.load()?;
     ensure!(!state.hosts.is_empty(), "No hosts to export");
     let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
+    let mut aliases = std::collections::HashSet::new();
+    for host in &state.hosts {
+        validate(host)?;
+        ensure!(
+            aliases.insert(host.alias.to_ascii_lowercase()),
+            "Duplicate alias '{}'. Rename one of the matching hosts before exporting.",
+            host.alias
+        );
+    }
     let mut entries = Vec::new();
     for host in state.hosts {
-        validate(&host)?;
         let key = host.credential_key();
-        let gate = AuthGate::acquire(store, &key)?;
+        let gate = passwords
+            .then(|| AuthGate::acquire(store, &key))
+            .transpose()?;
         entries.push(Entry {
             host,
-            password: vault
-                .get_password(&key)
-                .context("Cannot read all saved passwords. Check the vault before exporting.")?,
-            paused: gate.is_paused(),
+            password: if passwords {
+                vault
+                    .get_password(&key)
+                    .context("Cannot read all saved passwords. Check the vault before exporting.")?
+            } else {
+                None
+            },
+            paused: gate.as_ref().is_some_and(|g| g.is_paused()),
+            identity: None,
+            desktop: None,
         });
     }
-    Ok(entries)
+    Ok((entries, state.settings))
 }
 
 // Generate legacy fixtures for the encrypted Android and desktop import tests.
 #[cfg(test)]
 fn legacy_fixture(store: &ConfigStore, passphrase: &str) -> Result<String> {
-    let bytes = Zeroizing::new(serde_json::to_vec(&read_entries(store)?)?);
+    encrypt(&read_entries(store)?, passphrase)
+}
+
+pub fn export_encrypted(
+    store: &ConfigStore,
+    passphrase: &str,
+    options: &ExportOptions,
+) -> Result<(Zeroizing<Vec<u8>>, usize)> {
+    let (text, count) =
+        encrypted_verified(store, passphrase, &home_dir()?, options, verify_os_user)?;
+    Ok((Zeroizing::new(text.into_bytes()), count))
+}
+
+fn home_dir() -> Result<std::path::PathBuf> {
+    Ok(directories::BaseDirs::new()
+        .context("Cannot locate home directory")?
+        .home_dir()
+        .to_owned())
+}
+
+#[cfg(test)]
+fn export_keys_verified(
+    store: &ConfigStore,
+    passphrase: &str,
+    home: &std::path::Path,
+    verify: impl FnOnce(&str) -> Result<()>,
+) -> Result<(String, usize)> {
+    encrypted_verified(
+        store,
+        passphrase,
+        home,
+        &ExportOptions {
+            keys: true,
+            ..Default::default()
+        },
+        verify,
+    )
+}
+
+fn encrypted_verified(
+    store: &ConfigStore,
+    passphrase: &str,
+    home: &std::path::Path,
+    options: &ExportOptions,
+    verify: impl FnOnce(&str) -> Result<()>,
+) -> Result<(String, usize)> {
+    ensure!(
+        passphrase.trim().chars().count() >= 12,
+        "Use at least 12 characters for the backup passphrase"
+    );
+    verify(if options.keys || options.defaults {
+        "Export SSH hosts and private keys to an encrypted backup"
+    } else {
+        "Export SSH Keeper data to an encrypted backup"
+    })?;
+    let (mut entries, settings) = snapshot(store, !options.omit_passwords)?;
+    let mut collector = keys::Collector::default();
+    if options.keys {
+        collector.collect(&mut entries, home)?;
+    }
+    entries[0].desktop = Some(Extras::collect(home, &settings, options, &mut collector)?);
+    Ok((encrypt(&entries, passphrase)?, collector.count))
+}
+
+fn encrypt(entries: &[Entry], passphrase: &str) -> Result<String> {
+    let bytes = Zeroizing::new(serde_json::to_vec(entries)?);
+    ensure!(bytes.len() <= LIMIT, "Backup exceeds 16 MiB");
     let mut data = rand::random::<[u8; 28]>().to_vec();
     let ciphertext = cipher(passphrase, &data[..16])
         .encrypt(Nonce::from_slice(&data[16..]), bytes.as_slice())
@@ -98,13 +193,7 @@ fn legacy_fixture(store: &ConfigStore, passphrase: &str) -> Result<String> {
 }
 
 fn validate(host: &HostProfile) -> Result<()> {
-    let token = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('-')
-            && !s
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || "*?!#\"'\x60$;&|<>".contains(c))
-    };
+    use crate::ssh_config::valid_config_token as token;
     ensure!(
         host.port != 0
             && token(&host.alias)
@@ -122,9 +211,22 @@ fn validate(host: &HostProfile) -> Result<()> {
 }
 
 pub fn import(store: &ConfigStore, encoded: &str, passphrase: &str) -> Result<String> {
+    import_to(store, encoded, passphrase, &home_dir()?)
+}
+
+fn import_to(
+    store: &ConfigStore,
+    encoded: &str,
+    passphrase: &str,
+    home: &std::path::Path,
+) -> Result<String> {
+    merge(store, decode(encoded, passphrase)?, home)
+}
+
+fn decode(encoded: &str, passphrase: &str) -> Result<Vec<Entry>> {
     ensure!(encoded.len() <= LIMIT, "Backup exceeds 16 MiB");
     let entries = if encoded.starts_with(PREFIX) {
-        decrypt_legacy(encoded, passphrase)?
+        decrypt(encoded, passphrase)?
     } else {
         let backup: PlainBackup =
             serde_json::from_str(encoded).map_err(|_| anyhow!("Invalid SSH Keeper backup"))?;
@@ -132,12 +234,19 @@ pub fn import(store: &ConfigStore, encoded: &str, passphrase: &str) -> Result<St
             backup.format == PLAIN_FORMAT,
             "Unsupported SSH Keeper backup"
         );
+        ensure!(
+            backup
+                .entries
+                .iter()
+                .all(|entry| entry.identity.is_none() && entry.desktop.is_none()),
+            "Key files require an encrypted backup"
+        );
         backup.entries
     };
-    merge(store, entries)
+    Ok(entries)
 }
 
-fn decrypt_legacy(encoded: &str, passphrase: &str) -> Result<Vec<Entry>> {
+fn decrypt(encoded: &str, passphrase: &str) -> Result<Vec<Entry>> {
     let data = STANDARD
         .decode(
             encoded
@@ -156,44 +265,242 @@ fn decrypt_legacy(encoded: &str, passphrase: &str) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn merge(store: &ConfigStore, entries: Vec<Entry>) -> Result<String> {
+pub fn preview(store: &ConfigStore, encoded: &str, passphrase: &str) -> Result<Preview> {
+    preview_entries(store, &decode(encoded, passphrase)?, &home_dir()?)
+}
+
+fn preview_entries(
+    store: &ConfigStore,
+    entries: &[Entry],
+    home: &std::path::Path,
+) -> Result<Preview> {
+    let _lock = store.lock("config.lock")?;
+    let state = store.load()?;
+    let actions = plan(entries, &state, home)?;
+    let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
+    summarize(&vault, entries, &actions, home)
+}
+
+fn summarize(
+    vault: &PasswordVault,
+    entries: &[Entry],
+    actions: &[Action],
+    home: &std::path::Path,
+) -> Result<Preview> {
+    let mut presence = vault.presence_lookup();
+    let mut result = Preview::default();
+    let mut accounts = std::collections::HashSet::new();
+    for (entry, action) in entries.iter().zip(actions) {
+        let alias = entry.host.alias.clone();
+        match action {
+            Action::Conflict => {
+                result.conflicts.push(alias);
+                continue;
+            }
+            Action::New => result.new_hosts.push(alias),
+            Action::Existing(_, missing) => {
+                result.matching.push(alias.clone());
+                if entry.identity.is_some() {
+                    if *missing {
+                        result.repairs.push(alias);
+                    } else {
+                        result.existing_keys.push(alias);
+                    }
+                }
+            }
+        }
+        if entry.identity.is_some() {
+            result.keys += 1;
+        }
+        let key = entry.host.credential_key();
+        if entry.password.is_some() && accounts.insert(key.clone()) {
+            if presence(&key)? {
+                result.kept_passwords += 1;
+            } else {
+                result.passwords += 1;
+            }
+        }
+    }
+    if let Some(extra) = &entries[0].desktop {
+        result.extras(extra, home, entries)?;
+    }
+    Ok(result)
+}
+
+pub fn import_selected(
+    store: &ConfigStore,
+    encoded: &str,
+    passphrase: &str,
+    options: &ImportOptions,
+    reviewed: &Preview,
+) -> Result<String> {
+    apply(
+        store,
+        decode(encoded, passphrase)?,
+        &home_dir()?,
+        options,
+        Some(reviewed),
+    )
+}
+
+enum Action {
+    New,
+    Existing(usize, bool),
+    Conflict,
+}
+
+fn plan(entries: &[Entry], state: &crate::AppState, home: &std::path::Path) -> Result<Vec<Action>> {
     ensure!(!entries.is_empty(), "Empty backup");
-    for entry in &entries {
+    let aliases: HashMap<_, _> = state
+        .hosts
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.alias.to_ascii_lowercase(), i))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut actions = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
         validate(&entry.host)?;
         ensure!(
             entry.password.as_deref() != Some(""),
             "Empty saved password"
         );
+        ensure!(
+            i == 0 || entry.desktop.is_none(),
+            "Duplicate desktop settings"
+        );
+        if let Some(key) = &entry.identity {
+            match key {
+                keys::Identity::Shared(n) => ensure!(
+                    *n < i && matches!(entries[*n].identity, Some(keys::Identity::Files { .. })),
+                    "Invalid shared key"
+                ),
+                keys::Identity::Files { private, public } => {
+                    keys::validate(private, public.as_deref())?
+                }
+            }
+        }
+        let alias = entry.host.alias.to_ascii_lowercase();
+        ensure!(
+            seen.insert(alias.clone()),
+            "Duplicate alias in backup: {}",
+            entry.host.alias
+        );
+        actions.push(match aliases.get(&alias) {
+            None => Action::New,
+            Some(&idx) => {
+                let host = &state.hosts[idx];
+                if host.credential_key() != entry.host.credential_key()
+                    || host.proxy_jump != entry.host.proxy_jump
+                {
+                    Action::Conflict
+                } else {
+                    Action::Existing(
+                        idx,
+                        entry.identity.is_some()
+                            && keys::missing(host.identity_file.as_deref(), home)?,
+                    )
+                }
+            }
+        });
     }
+    // A conflicting gateway must not silently redirect a newly imported route.
+    let mut blocked = std::collections::HashSet::new();
+    for (entry, action) in entries.iter().zip(&actions) {
+        if matches!(action, Action::Conflict) {
+            blocked.insert(entry.host.alias.to_ascii_lowercase());
+        }
+    }
+    while !blocked.is_empty() {
+        let before = blocked.len();
+        for (entry, action) in entries.iter().zip(&mut actions) {
+            if entry.host.proxy_jump.as_deref().is_some_and(|jump| {
+                jump.split(',').any(|hop| {
+                    let host = hop.rsplit('@').next().unwrap().trim_start_matches("ssh://");
+                    blocked.contains(&host.split(':').next().unwrap().to_ascii_lowercase())
+                })
+            }) {
+                *action = Action::Conflict;
+                blocked.insert(entry.host.alias.to_ascii_lowercase());
+            }
+        }
+        if blocked.len() == before {
+            break;
+        }
+    }
+    Ok(actions)
+}
+
+fn merge(store: &ConfigStore, entries: Vec<Entry>, home: &std::path::Path) -> Result<String> {
+    apply(store, entries, home, &ImportOptions::default(), None)
+}
+
+fn apply(
+    store: &ConfigStore,
+    entries: Vec<Entry>,
+    home: &std::path::Path,
+    options: &ImportOptions,
+    reviewed: Option<&Preview>,
+) -> Result<String> {
     let _lock = store.lock("config.lock")?;
     let mut state = store.load()?;
+    let actions = plan(&entries, &state, home)?;
     let vault = PasswordVault::new(store.clone(), state.settings.vault_backend);
+    if let Some(reviewed) = reviewed {
+        ensure!(
+            summarize(&vault, &entries, &actions, home)? == *reviewed,
+            "Local data changed after preview. Review the import again."
+        );
+    }
     let before = state.hosts.len();
-    let mut aliases: HashMap<_, _> = state
-        .hosts
-        .iter()
-        .map(|h| (h.alias.to_ascii_lowercase(), h.credential_key()))
-        .collect();
     let mut credentials = HashMap::new();
-    for entry in &entries {
-        let alias = entry.host.alias.to_ascii_lowercase();
-        let key = entry.host.credential_key();
-        if let Some(existing) = aliases.get(&alias) {
-            if existing != &key {
+    let mut keys = keys::Restore::default();
+    let mut updated = 0;
+    let mut conflicts = 0;
+    let mut imported = Vec::new();
+    for (i, (entry, action)) in entries.iter().zip(actions).enumerate() {
+        match action {
+            Action::Conflict => {
+                conflicts += 1;
                 continue;
             }
-        } else {
-            aliases.insert(alias, key.clone());
-            state.hosts.push(entry.host.clone());
+            Action::Existing(idx, missing) => {
+                imported.push(idx);
+                let host = &mut state.hosts[idx];
+                if entry.identity.is_some()
+                    && ((missing && !options.skip_repairs)
+                        || options.switch_keys.contains(&entry.host.alias))
+                {
+                    host.identity_file = Some(keys.restore(&entries, i, home)?);
+                    host.updated_at = chrono::Utc::now();
+                    updated += 1;
+                }
+            }
+            Action::New => {
+                let mut host = entry.host.clone();
+                if entry.identity.is_some() {
+                    host.identity_file = Some(keys.restore(&entries, i, home)?);
+                }
+                imported.push(state.hosts.len());
+                state.hosts.push(host);
+            }
         }
-        if let Some(password) = &entry.password {
-            credentials.insert(key, (password, entry.paused));
+        if !options.skip_passwords {
+            if let Some(password) = &entry.password {
+                credentials.insert(entry.host.credential_key(), (password, entry.paused));
+            }
         }
     }
     let added = state.hosts.len() - before;
-    if added > 0 {
+    let extras = entries[0].desktop.as_ref();
+    let previous = state.settings.clone();
+    if let Some(extra) = extras {
+        extra.apply(options, &mut state.settings);
+    }
+    if added + updated > 0 || previous != state.settings {
         store.save(&state)?;
     }
+    let key_count = keys.commit();
     let mut restored = 0;
     for (key, (password, paused)) in credentials {
         if vault.restore_password(&key, password, paused).context(
@@ -202,10 +509,36 @@ fn merge(store: &ConfigStore, entries: Vec<Entry>) -> Result<String> {
             restored += 1;
         }
     }
-    Ok(format!(
-        "Added {added} hosts and {restored} passwords. Skipped {} existing aliases.",
-        entries.len() - added
-    ))
+    let mut message = format!("Added {added} hosts, updated keys on {updated} existing hosts, restored {restored} passwords and {key_count} SSH keys. Skipped {conflicts} conflicting hosts.");
+    if previous != state.settings {
+        message += " Settings updated.";
+    }
+    if let Some(extra) = extras {
+        match extra.restore_files(&entries, home, options) {
+            Ok(report) => message += &report,
+            Err(error) => {
+                message += &format!(" File migration incomplete. Check files and retry. {error:#}")
+            }
+        }
+    }
+    let missing: Vec<_> = imported
+        .iter()
+        .map(|&idx| &state.hosts[idx])
+        .filter(|host| {
+            host.identity_file.as_deref().is_some_and(|raw| {
+                !raw.eq_ignore_ascii_case("none")
+                    && !keys::resolve(raw, home).is_some_and(|path| path.is_file())
+            })
+        })
+        .map(|host| host.alias.as_str())
+        .collect();
+    if !missing.is_empty() {
+        message += &format!(
+            " Check missing or unresolved IdentityFile paths for {}.",
+            missing.join(", ")
+        );
+    }
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -218,6 +551,309 @@ mod tests {
         let mode = VaultBackendMode::EncryptedFile;
         store.update_settings(|s| s.vault_backend = mode).unwrap();
         (store.clone(), PasswordVault::new(store, mode))
+    }
+
+    #[test]
+    fn key_export_requires_verification_and_encryption() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let (source, _) = setup(&src);
+        let host: HostProfile = serde_json::from_value(serde_json::json!({
+            "alias":"lab","user":"bob","hostname":"example.org","identity_file":"~/missing"
+        }))?;
+        source.upsert_host(host)?;
+        let phrase = "test passphrase";
+        assert!(export_keys_verified(&source, "short", src.path(), |_| panic!()).is_err());
+        let denied =
+            export_keys_verified(&source, phrase, src.path(), |_| anyhow::bail!("cancelled"));
+        assert_eq!(denied.unwrap_err().to_string(), "cancelled");
+        assert!(export_keys_verified(&source, phrase, src.path(), |_| Ok(())).is_err());
+        let plain = export_verified(&source, |_| Ok(()))?;
+        let mut json: serde_json::Value = serde_json::from_slice(&plain)?;
+        assert!(json["entries"][0].get("identity").is_none());
+        json["entries"][0]["identity"] = serde_json::json!({"Shared": 0});
+        assert!(import_to(&source, &json.to_string(), "", src.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_key_restore_discards_staged_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, _) = setup(&dir);
+        let entries = serde_json::from_value(serde_json::json!([
+            {"host":{"alias":"one","user":"alice","hostname":"example.org"},
+             "paused":false, "identity":{"Files":{"private":"-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"}}},
+            {"host":{"alias":"two","user":"alice","hostname":"example.net"},
+             "paused":false, "identity":{"Shared":999}}
+        ]))?;
+        assert!(merge(&store, entries, dir.path()).is_err());
+        assert!(store.load()?.hosts.is_empty());
+        assert!(!dir.path().join(".ssh").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_key_roundtrip_preserves_shared_files_without_overwrite() -> Result<()> {
+        use std::{fs, process::Command};
+        let src = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let (source, _) = setup(&src);
+        let (target, _) = setup(&dest);
+        let phrase = "test passphrase 123";
+        let path = src.path().join("id_ed25519");
+        let generated = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "key password", "-f"])
+            .arg(&path)
+            .output();
+        match generated {
+            Ok(result) => assert!(result.status.success()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::write(&path, "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n")?;
+                fs::write(path.with_extension("pub"), "ssh-ed25519 test\n")?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        for alias in ["gateway", "other"] {
+            source.upsert_host(serde_json::from_value(serde_json::json!({
+                "alias":alias, "user":"alice","hostname":"example.org",
+                "identity_file":"~/id_ed25519"
+            }))?)?;
+        }
+        let (data, count) = export_keys_verified(&source, phrase, src.path(), |_| Ok(()))?;
+        assert_eq!(count, 1);
+        assert!(!data.contains("PRIVATE KEY"));
+        assert!(import_to(&target, &data, "wrong", dest.path()).is_err());
+        let ssh = dest.path().join(".ssh");
+        assert!(!ssh.exists());
+        fs::create_dir(&ssh)?;
+        fs::write(ssh.join("id_ed25519"), "existing")?;
+        import_to(&target, &data, phrase, dest.path())?;
+        let hosts = target.load()?.hosts;
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].identity_file, hosts[1].identity_file);
+        let identity = hosts[0].identity_file.as_deref().unwrap();
+        let restored = dest.path().join(identity.strip_prefix("~/").unwrap());
+        assert!(fs::read(&restored)? == fs::read(&path)?);
+        assert!(fs::read(restored.with_extension("pub"))? == fs::read(path.with_extension("pub"))?);
+        assert_eq!(fs::read_to_string(ssh.join("id_ed25519"))?, "existing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&restored)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(restored.parent().unwrap())?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        target.sync_hosts(&ssh.join("config"))?;
+        let config = fs::read_to_string(ssh.join("config"))?;
+        assert_eq!(
+            config.matches(&format!("IdentityFile {identity}")).count(),
+            2
+        );
+        assert!(!config.contains("PRIVATE KEY"));
+        let before = fs::read_dir(&ssh)?.count();
+        import_to(&target, &data, phrase, dest.path())?;
+        assert_eq!(before, fs::read_dir(&ssh)?.count());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_legacy_aliases_cannot_produce_an_unimportable_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, _) = setup(&dir);
+        for alias in ["Lab", "LAB"] {
+            store.upsert_host(serde_json::from_value(serde_json::json!({
+                "alias":alias, "user":"alice", "hostname":"example.org"
+            }))?)?;
+        }
+        let err = export_verified(&store, |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("Duplicate alias 'LAB'"));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_import_plan_requires_another_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, _) = setup(&dir);
+        let entries: Vec<Entry> = serde_json::from_value(serde_json::json!([
+            {"host":{"alias":"lab","user":"alice","hostname":"example.org"},"paused":false},
+            {"host":{"alias":"db","user":"alice","hostname":"db.example.org"},"paused":false}
+        ]))?;
+        let preview = preview_entries(&store, &entries, dir.path())?;
+        store.upsert_host(entries[0].host.clone())?;
+        let err = apply(
+            &store,
+            entries,
+            dir.path(),
+            &ImportOptions::default(),
+            Some(&preview),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("changed after preview"));
+        assert!(store.find_host_by_alias("db")?.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_skips_symlinked_trust_file_without_blocking_other_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir(&ssh)?;
+        std::os::unix::fs::symlink("missing", ssh.join("known_hosts"))?;
+        let extra = Extras {
+            known_hosts: Some("db ssh-ed25519 key\n".into()),
+            ..Default::default()
+        };
+        let mut preview = Preview::default();
+        preview.extras(&extra, dir.path(), &[])?;
+        assert_eq!((preview.known_add, preview.known_skip), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_migration_previews_repairs_and_preserves_local_data() -> Result<()> {
+        use std::fs;
+        let src = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let (source, vault) = setup(&src);
+        let (target, _) = setup(&dest);
+        let ssh = src.path().join(".ssh");
+        let local = dest.path().join(".ssh");
+        fs::create_dir_all(ssh.join("config.d"))?;
+        fs::create_dir(&local)?;
+        let private =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n";
+        fs::write(ssh.join("id_ed25519"), private)?;
+        fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 public\n")?;
+        fs::write(ssh.join("id_rsa"), private)?;
+        fs::write(local.join("id_rsa"), "local key")?;
+        fs::write(
+            ssh.join("known_hosts"),
+            "db ssh-ed25519 remote\nnew ssh-ed25519 key\n",
+        )?;
+        fs::write(local.join("known_hosts"), "db ssh-ed25519 local\n")?;
+        fs::write(
+            ssh.join("config"),
+            "Include config.d/*.conf\nHost personal\n User me\n",
+        )?;
+        fs::write(ssh.join("config.d/lab.conf"), "Host lab\n User dev\n")?;
+        let mut host: HostProfile = serde_json::from_value(serde_json::json!({
+            "alias":"gateway","user":"alice","hostname":"example.org","identity_file":"~/.ssh/id_ed25519"
+        }))?;
+        source.upsert_host(host.clone())?;
+        vault.set_password(&host.credential_key(), "excluded-password")?;
+        source.update_settings(|s| {
+            s.default_keepalive.enabled = true;
+            s.theme = crate::ThemeMode::Dark;
+            s.system_ssh_path = Some("/source/ssh".into());
+        })?;
+        source.sync_hosts(&ssh.join("config"))?;
+        host.identity_file = Some("~/.ssh/missing".into());
+        target.upsert_host(host)?;
+        let options = ExportOptions {
+            keys: true,
+            defaults: true,
+            known_hosts: true,
+            manual: true,
+            preferences: true,
+            keepalive: true,
+            omit_passwords: true,
+        };
+        let phrase = "migration test passphrase";
+        let (data, count) = encrypted_verified(&source, phrase, src.path(), &options, |_| Ok(()))?;
+        assert_eq!(count, 2);
+        let entries = decode(&data, phrase)?;
+        assert!(entries[0].password.is_none());
+        let extra = entries[0].desktop.as_ref().unwrap();
+        assert!(!extra.manual["config"].contains("gateway"));
+        let preview = preview_entries(&target, &entries, dest.path())?;
+        assert_eq!(preview.repairs, ["gateway"]);
+        assert_eq!(preview.defaults, ["id_ed25519"]);
+        assert_eq!(preview.kept_defaults, ["id_rsa"]);
+        assert_eq!(preview.manual, ["config", "config.d/lab.conf"]);
+        assert_eq!((preview.known_add, preview.known_skip), (1, 1));
+        assert!(!local.join("id_ed25519").exists());
+        let options = ImportOptions {
+            defaults: true,
+            known_hosts: true,
+            manual: true,
+            keepalive: true,
+            preferences: true,
+            ..Default::default()
+        };
+        let report = apply(&target, entries, dest.path(), &options, Some(&preview))?;
+        assert!(!report.contains("incomplete"), "{report}");
+        let state = target.load()?;
+        assert_eq!(state.hosts.len(), 1);
+        assert!(state.settings.default_keepalive.enabled);
+        assert_eq!(state.settings.theme, crate::ThemeMode::Dark);
+        assert!(state.settings.system_ssh_path.is_none());
+        assert_eq!(
+            state.settings.vault_backend,
+            VaultBackendMode::EncryptedFile
+        );
+        let restored = state.hosts[0]
+            .identity_file
+            .as_deref()
+            .unwrap()
+            .strip_prefix("~/")
+            .unwrap();
+        assert!(fs::read_to_string(dest.path().join(restored))? == private);
+        assert_eq!(fs::read_to_string(local.join("id_rsa"))?, "local key");
+        assert!(fs::read_to_string(local.join("id_ed25519"))? == private);
+        assert!(local.join("id_ed25519.pub").exists());
+        assert_eq!(
+            fs::read_to_string(local.join("known_hosts"))?,
+            "db ssh-ed25519 local\nnew ssh-ed25519 key\n"
+        );
+        assert!(!local.join("config").exists());
+        assert!(fs::read_dir(&local)?
+            .flatten()
+            .any(|item| item.path().join("manual/config.d/lab.conf").exists()));
+        let entries = decode(&data, phrase)?;
+        let preview = preview_entries(&target, &entries, dest.path())?;
+        assert_eq!(preview.existing_keys, ["gateway"]);
+        let new_options = ImportOptions {
+            switch_keys: vec!["gateway".into()],
+            ..Default::default()
+        };
+        apply(&target, entries, dest.path(), &new_options, Some(&preview))?;
+        assert_ne!(
+            target.load()?.hosts[0].identity_file,
+            state.hosts[0].identity_file
+        );
+        assert!(dest.path().join(restored).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_jump_host_blocks_dependents_and_unsafe_paths_are_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, _) = setup(&dir);
+        store.upsert_host(serde_json::from_value(serde_json::json!({
+            "alias":"gateway","user":"alice","hostname":"local"
+        }))?)?;
+        let entries: Vec<Entry> = serde_json::from_value(serde_json::json!([
+            {"host":{"alias":"lab","user":"alice","hostname":"lab","proxy_jump":"user@GATEWAY:22"},"paused":false},
+            {"host":{"alias":"gateway","user":"alice","hostname":"remote"},"paused":false}
+        ]))?;
+        let preview = preview_entries(&store, &entries, dir.path())?;
+        assert_eq!(preview.conflicts, ["lab", "gateway"]);
+        let mut extra = Extras::default();
+        extra.manual.insert("../escape".into(), "test".into());
+        assert!(Preview::default()
+            .extras(&extra, dir.path(), &entries)
+            .is_err());
+        assert!(migration::default_available(dir.path(), "../escape").is_err());
+        assert_eq!(
+            migration::known_plan("|1|salt|hash ssh-ed25519 key\n", "foo ssh-ed25519 other\n"),
+            (vec![], 1)
+        );
+        Ok(())
     }
 
     #[test]

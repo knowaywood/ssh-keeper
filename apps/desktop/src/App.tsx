@@ -183,15 +183,20 @@ export const App: React.FC = () => {
   }, [revealed]);
 
   const handleSaveHost = async (req: SaveHostRequest) => {
-    if (!editingHost && snapshot?.hosts.some(
-      ({ profile }) => profile.alias.toLowerCase() === req.alias.toLowerCase()
+    if (snapshot?.hosts.some(
+      ({ profile }) => profile.alias !== req.original_alias &&
+        profile.alias.toLowerCase() === req.alias.toLowerCase()
     )) {
-      throw "This alias is already in use. Choose a different alias for the new account.";
+      throw "This alias is already in use. Choose a different alias.";
     }
     const next = await api.saveHost(req);
     setSnapshot(next);
     setSettingsDraft(next.settings);
-    showToast("ok", `Saved host "${req.alias}" and synced ~/.ssh/config`);
+    if (next.warning) {
+      showToast("err", `Saved host "${req.alias}". ${next.warning}`);
+    } else {
+      showToast("ok", `Saved host "${req.alias}" and synced ~/.ssh/config`);
+    }
   };
 
   const handleDeleteHost = async (alias: string) => {
@@ -560,7 +565,7 @@ export const App: React.FC = () => {
                     : "Enable Keepalive"}
                 </button>
                 <button className="btn secondary" onClick={() => setBackupOpen(true)}>
-                  <RefreshCw size={15} /> Backup &amp; Sync
+                  <RefreshCw size={15} /> Backup &amp; Restore
                 </button>
                 <button
                   className="btn primary"
@@ -684,7 +689,7 @@ export const App: React.FC = () => {
                 <h3>Host backups</h3>
                 <p className="muted">Import and export backups with automatic SSH config sync.</p>
                 <button className="btn secondary" onClick={() => setBackupOpen(true)}>
-                  <RefreshCw size={15} /> Backup &amp; Sync
+                  <RefreshCw size={15} /> Backup &amp; Restore
                 </button>
               </div>
             )}

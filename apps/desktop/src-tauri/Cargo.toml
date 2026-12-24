@@ -1,6 +1,6 @@
 [package]
 name = "ssh-keeper-desktop"
-version = "0.1.9"
+version = "0.1.10"
 description = "Cross-platform SSH password manager & keepalive helper for VS Code Remote-SSH"
 authors = ["knowaywood"]
 edition = "2021"

@@ -67,6 +67,7 @@ export interface UpdateInfo {
 }
 
 export interface SaveHostRequest {
+  original_alias?: string;
   alias: string;
   hostname: string;
   port: number;

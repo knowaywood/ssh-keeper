@@ -132,21 +132,98 @@ impl ConfigStore {
         Ok(host.clone())
     }
 
-    pub fn upsert_host(&self, mut profile: HostProfile) -> Result<HostProfile> {
+    /// Import each new alias once, using the same case rules as the editor.
+    pub fn import_new_hosts(&self, content: &str) -> Result<usize> {
         let _lock = self.lock("config.lock")?;
         let mut state = self.load()?;
-        let now = Utc::now();
-        profile.updated_at = now;
+        let mut taken: std::collections::HashSet<_> = state
+            .hosts
+            .iter()
+            .map(|host| host.alias.to_ascii_lowercase())
+            .collect();
+        let before = state.hosts.len();
+        state.hosts.extend(
+            parse_ssh_config_hosts(content)
+                .into_iter()
+                .filter(|host| taken.insert(host.alias.to_ascii_lowercase())),
+        );
+        let added = state.hosts.len() - before;
+        if added > 0 {
+            self.save(&state)?;
+        }
+        Ok(added)
+    }
 
-        if let Some(existing) = state.hosts.iter_mut().find(|h| h.alias == profile.alias) {
-            profile.created_at = existing.created_at;
-            *existing = profile.clone();
+    pub fn upsert_host(&self, profile: HostProfile) -> Result<HostProfile> {
+        let _lock = self.lock("config.lock")?;
+        let mut state = self.load()?;
+        let index = state.hosts.iter().position(|h| h.alias == profile.alias);
+        self.write_host(&mut state, index, profile)
+    }
+
+    /// The editor supplies the original alias for edits and None for new hosts.
+    pub fn save_host_edit(
+        &self,
+        original: Option<&str>,
+        profile: HostProfile,
+    ) -> Result<HostProfile> {
+        let _lock = self.lock("config.lock")?;
+        let mut state = self.load()?;
+        let index = original
+            .map(|alias| {
+                state
+                    .hosts
+                    .iter()
+                    .position(|h| h.alias == alias)
+                    .context("Host no longer exists. Refresh the host list.")
+            })
+            .transpose()?;
+
+        if original != Some(profile.alias.as_str()) {
+            anyhow::ensure!(
+                crate::ssh_config::valid_config_token(&profile.alias)
+                    && !profile.alias.contains([',', '@', '=', '\\']),
+                "Enter a single SSH alias without spaces, wildcards or special characters."
+            );
+            anyhow::ensure!(
+                !state
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .any(|(i, host)| Some(i) != index
+                        && host.alias.eq_ignore_ascii_case(&profile.alias)),
+                "This alias is already in use. Choose a different alias."
+            );
+            if let Some(old) = original {
+                for host in &mut state.hosts {
+                    if let Some(jump) = &mut host.proxy_jump {
+                        let updated = rename_jump(jump, old, &profile.alias);
+                        if updated != *jump {
+                            *jump = updated;
+                            host.updated_at = Utc::now();
+                        }
+                    }
+                }
+            }
+        }
+        self.write_host(&mut state, index, profile)
+    }
+
+    fn write_host(
+        &self,
+        state: &mut AppState,
+        index: Option<usize>,
+        mut profile: HostProfile,
+    ) -> Result<HostProfile> {
+        profile.updated_at = Utc::now();
+        if let Some(i) = index {
+            profile.created_at = state.hosts[i].created_at;
+            state.hosts[i] = profile.clone();
         } else {
-            profile.created_at = now;
+            profile.created_at = profile.updated_at;
             state.hosts.push(profile.clone());
         }
-
-        self.save(&state)?;
+        self.save(state)?;
         Ok(profile)
     }
 
@@ -279,5 +356,94 @@ impl ConfigStore {
         let updated = state.settings.clone();
         self.save(&state)?;
         Ok(updated)
+    }
+}
+
+// Replace only the host component of each [user@]host[:port] hop.
+fn rename_jump(jump: &str, old: &str, new: &str) -> String {
+    if jump.eq_ignore_ascii_case("none") {
+        return jump.to_owned();
+    }
+    jump.split(',')
+        .map(|hop| {
+            let target = hop.strip_prefix("ssh://").unwrap_or(hop);
+            let address = target.rsplit_once('@').map_or(target, |(_, addr)| addr);
+            let host = address
+                .rsplit_once(':')
+                .filter(|(name, port)| !name.contains(':') && port.parse::<u16>().is_ok())
+                .map_or(address, |(name, _)| name);
+            if host.eq_ignore_ascii_case(old) {
+                let prefix = &hop[..hop.len() - address.len()];
+                format!("{prefix}{new}{}", &address[host.len()..])
+            } else {
+                hop.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_import_keeps_first_alias_and_never_replaces_existing_accounts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::with_dir(dir.path());
+        let config = "Host Lab\n User alice\nHost lab\n User bob\n";
+        assert_eq!(store.import_new_hosts(config)?, 1);
+        assert_eq!(store.import_new_hosts("Host LAB\n User carol\n")?, 0);
+        assert_eq!(store.load()?.hosts[0].user, "alice");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_updates_managed_hosts_and_preserves_account() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::with_dir(dir.path());
+        let path = dir.path().join("ssh_config");
+        fs::write(&path, "Host manual\n    HostName manual.example\n")?;
+        let hosts = parse_ssh_config_hosts("Host relay\n HostName relay.example\n User alice\nHost db\n HostName db.example\n ProxyJump bob@RELAY:2222,relay-2\n");
+        let relay = store.upsert_host(hosts[0].clone())?;
+        store.upsert_host(hosts[1].clone())?;
+        store.sync_hosts(&path)?;
+        let mut edited = relay.clone();
+        edited.alias = "gateway".into();
+        edited.notes = Some("edited".into());
+        store.save_host_edit(Some("relay"), edited)?;
+        let saved = store.find_host_by_alias("gateway")?.unwrap();
+        assert_eq!(saved.created_at, relay.created_at);
+        assert_eq!(saved.credential_key(), relay.credential_key());
+        assert_eq!(saved.notes.as_deref(), Some("edited"));
+        assert!(store.find_host_by_alias("relay")?.is_none());
+        assert_eq!(store.sync_hosts(&path)?, 2);
+        let config = fs::read_to_string(path)?;
+        assert!(config.contains("Host manual\n"));
+        assert!(config.contains("Host gateway\n"));
+        assert!(!config.contains("Host relay\n"));
+        assert!(config.contains("ProxyJump bob@gateway:2222,relay-2"));
+        Ok(())
+    }
+
+    #[test]
+    fn editor_rejects_conflicts_and_stale_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::with_dir(dir.path());
+        let mut host = parse_ssh_config_hosts("Host lab\n HostName lab.example\n").remove(0);
+        store.save_host_edit(None, host.clone())?;
+        host.alias = "Lab".into();
+        assert!(store.save_host_edit(None, host.clone()).is_err());
+        store.save_host_edit(Some("lab"), host.clone())?;
+        host.alias = "other".into();
+        assert!(store.save_host_edit(Some("lab"), host.clone()).is_err());
+        store.save_host_edit(None, host.clone())?;
+        let before = fs::read(store.config_file_path())?;
+        for alias in ["OTHER", "other", "two hosts", "*", ""] {
+            host.alias = alias.into();
+            assert!(store.save_host_edit(Some("Lab"), host.clone()).is_err());
+        }
+        assert_eq!(before, fs::read(store.config_file_path())?);
+        Ok(())
     }
 }

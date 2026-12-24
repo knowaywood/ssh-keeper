@@ -41,6 +41,7 @@ pub fn run() {
             commands::sync_config,
             commands::import_ssh_config,
             commands::export_backup,
+            commands::preview_backup,
             commands::import_backup,
             commands::toggle_vscode_binding,
             commands::open_in_vscode,

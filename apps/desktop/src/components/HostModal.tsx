@@ -64,6 +64,7 @@ export const HostModal: React.FC<HostModalProps> = ({
     setSaving(true);
     try {
       await onSave({
+        original_alias: initial?.profile.alias,
         alias: alias.trim(),
         hostname: hostname.trim(),
         port: Number(port) || 22,
@@ -110,7 +111,6 @@ export const HostModal: React.FC<HostModalProps> = ({
               <span>Host Alias *</span>
               <input
                 required
-                disabled={isEdit}
                 placeholder="e.g. gpu-server"
                 value={alias}
                 onChange={(e) => setAlias(e.target.value)}

@@ -72,9 +72,32 @@ export interface TransferResult {
   sync_error: string | null;
 }
 
+export interface BackupPreview {
+  new_hosts: string[];
+  matching: string[];
+  conflicts: string[];
+  repairs: string[];
+  existing_keys: string[];
+  keys: number;
+  passwords: number;
+  kept_passwords: number;
+  defaults: string[];
+  kept_defaults: string[];
+  known_add: number;
+  known_skip: number;
+  manual: string[];
+  keepalive: AppSettings["default_keepalive"] | null;
+  preferences: boolean;
+  auto_accept: boolean;
+}
+
 export const api = {
-  exportBackup: () => invoke<TransferResult>("export_backup"),
-  importBackup: (data: string, passphrase: string) => invoke<TransferResult>("import_backup", { data, passphrase }),
+  exportBackup: (options: Record<string, boolean> | null, passphrase: string) =>
+    invoke<TransferResult>("export_backup", { options, passphrase }),
+  previewBackup: (data: string, passphrase: string) =>
+    invoke<BackupPreview>("preview_backup", { data, passphrase }),
+  importBackup: (data: string, passphrase: string, reviewed: BackupPreview, options: Record<string, boolean | FormDataEntryValue[]>) =>
+    invoke<TransferResult>("import_backup", { data, passphrase, reviewed, options }),
   async trayStartup(enabled?: boolean): Promise<boolean> {
     return invoke<boolean>("tray_startup", { enabled });
   },
@@ -90,12 +113,15 @@ export const api = {
     return structuredClone(mockState);
   },
 
-  async saveHost(req: SaveHostRequest): Promise<DashboardSnapshot> {
+  async saveHost(req: SaveHostRequest): Promise<DashboardSnapshot & { warning?: string | null }> {
     if (isTauriRuntime()) {
       return invoke<DashboardSnapshot>("save_host", { req });
     }
     const now = new Date().toISOString();
-    const idx = mockState.hosts.findIndex((h) => h.profile.alias === req.alias);
+    const idx = mockState.hosts.findIndex((h) => h.profile.alias === req.original_alias);
+    if (req.original_alias !== undefined && idx < 0) {
+      throw new Error("Host no longer exists. Refresh the host list.");
+    }
     const existingPw = idx >= 0 ? mockState.hosts[idx].has_password : false;
     const hasPw = req.clear_password
       ? false

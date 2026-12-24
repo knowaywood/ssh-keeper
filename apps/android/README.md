@@ -32,7 +32,7 @@ For encrypted backups, choose **Backup → Export** on Android. Use a unique pas
 
 Android asks for a biometric or device credential check for each password that it reads or saves. Exports without passwords also require verification. Canceling verification discards staged changes. Review the account list before confirming. Only use backups you trust.
 
-Android keeps existing profiles and passwords. A matching account can receive a missing password. Android groups aliases by username, hostname and port, so additional aliases for the same account are skipped. Only single-hop routes through an explicit direct alias are supported. Unresolved routes are skipped. Review the jump host and keepalive interval on the destination. Private key files, host fingerprints and global settings stay local. Desktop key and working directory paths are retained as metadata.
+Android keeps existing profiles and passwords. A matching account can receive a missing password. Android groups aliases by username, hostname and port, so additional aliases for the same account are skipped. Only single-hop routes through an explicit direct alias are supported. Unresolved routes are skipped. Review the jump host and keepalive interval on the destination. Android ignores key files embedded in encrypted desktop backups. Android exports exclude private keys, host fingerprints and global settings. Desktop key and working directory paths are retained as metadata.
 
 ## Authentication and routing
 
