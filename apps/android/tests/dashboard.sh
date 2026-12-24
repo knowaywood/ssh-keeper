@@ -70,7 +70,9 @@ addEventListener("load", async () => {
       window.__TAURI_INTERNALS__ = {invoke: async (cmd,args) => {
         if (cmd === "get_dashboard") throw Error("no refresh in preview");
         calls.push({cmd,args});
-        if (cmd === "export_backup") return {message:"Saved and synced",sync_error:null};
+        if (cmd === "export_backup") return {message:"Saved and synced",sync_error:null,
+          recovery_code:args.options ? "generated-test-code" : undefined};
+        if (cmd === "unlock_backup") return args.data.endsWith("local") ? "generated-test-code" : null;
         if (cmd === "preview_backup") return {new_hosts:["lab"],matching:["work", "spare"],conflicts:[],repairs:[],
           duplicates:[{local:"office",incoming:"work",account:"bob@host:22",jump:null},
             {local:"relay",incoming:"spare",account:"alice@host:22",jump:"gateway"}],
@@ -82,25 +84,46 @@ addEventListener("load", async () => {
         throw Error("Unexpected command");
       }};
       const click = async label => {
-        [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label).click();
-        await pause();
+        for (let i = 0; i < 12; i++) {
+          const button = [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+          if (button && !button.disabled) {
+            button.click();
+            await pause();
+            return;
+          }
+          await pause();
+        }
+        throw Error("Button unavailable " + label);
       };
       await click("Backup & Restore");
       await click("Export Backup");
       const password = () => document.querySelector('.modal input[type=password]');
-      check(!password() && document.querySelector(".modal").textContent.includes("Anyone with this file"),"plaintext warning");
-      const migration = document.querySelector(".modal input[type=checkbox]");
-      check(!migration.checked, "system verification by default");
-      migration.click();
-      await pause();
-      check(password()?.required && document.querySelector(".modal [name=keys]"), "encrypted migration is optional");
-      password().value = "test passphrase";
-      migration.click();
-      await pause();
-      check(!password() && !document.querySelector(".modal [name=keys]"), "no migration fields in normal export");
+      check(!password() && document.querySelectorAll(".export-row").length === 4, "full backup overview");
+      check(!document.querySelector(".modal input[type=checkbox]"),"no mode selection");
       await click("Verify & Export");
-      check(calls.some(c => c.cmd === "export_backup" && c.args.options === null && c.args.passphrase === ""),"system verification only");
-      check(document.querySelector(".modal").textContent.includes("Saved and synced"), "export result");
+      const full = calls.find(c => c.cmd === "export_backup").args;
+      check(!("passphrase" in full) && full.options.omit_passwords === false &&
+        ["keys","defaults","manual","preferences","known_hosts","keepalive"].every(k=>full.options[k]),"encrypted full export");
+      await click("Done");
+      await click("Backup & Restore");
+      await click("Export Backup");
+      await click("Customize");
+      const toggles = document.querySelectorAll(".modal [role=switch]");
+      check(toggles.length === 7 && [...toggles].every(t=>t.checked),"all enabled by default");
+      toggles[0].click();
+      await pause();
+      await click("Reset all");
+      check(toggles[0].checked,"reset restores passwords");
+      document.querySelector(".modal [name=keys]").click();
+      document.querySelector(".modal [name=defaults]").click();
+      await pause();
+      await click("Done editing");
+      check(!password() && document.querySelectorAll(".export-row").length === 3,"custom backup overview");
+      await click("Verify & Export");
+      check(calls.some(c => c.cmd === "export_backup" && !c.args.options.keys && !c.args.options.defaults &&
+        c.args.options.manual && !("passphrase" in c.args)), "custom encrypted export");
+      await click("Show recovery code");
+      check(document.querySelector('.modal [aria-label="Recovery code"]').value === "generated-test-code", "generated code");
       await click("Done");
       await click("Keepalive & Security");
       await click("Backup & Restore");
@@ -112,10 +135,13 @@ addEventListener("load", async () => {
         input.files = files.files;
         input.dispatchEvent(new Event("change", {bubbles:true}));
         await pause();
-        for (let i = 0; input.disabled && i < 5; i++) await pause();
+        for (let i = 0; input.disabled && i < 16; i++) await pause();
       };
       await choose("old.sshk","SSH-KEEPER-1:example");
-      check(password(),"legacy passphrase");
+      check(!password(),"system unlock by default");
+      await click("Preview Import");
+      for (let i = 0; !password() && i < 16; i++) await pause();
+      check(password()?.required,"older encrypted backup needs its original passphrase");
       await choose("new.sshk.json",'{"format":"SSH-KEEPER-PLAIN-1"}');
       check(!password(),"no passphrase for JSON");
       await click("Preview Import");
@@ -140,6 +166,13 @@ addEventListener("load", async () => {
       check(document.querySelector(".modal").textContent.includes("Synced 1 host"), "sync retry");
       await click("Done");
       await click("Backup & Restore");
+      await click("Import Backup");
+      await choose("new.sshk","SSH-KEEPER-1:local");
+      await click("Preview Import");
+      for (let i = 0; !document.querySelector(".modal [name=passwords]") && i < 16; i++) await pause();
+      check(calls.some(c=>c.cmd==="preview_backup" && c.args.passphrase==="generated-test-code"), "local unlock");
+      await click("Cancel");
+      await click("Backup & Restore");
       const advanced=document.querySelector(".advanced-ssh-config");
       check(!advanced.open, "collapsed advanced config");
       advanced.querySelector("summary").click();
@@ -154,7 +187,7 @@ for run in android:320 android:360 android:412 desktop:1080; do
   echo "$run"
   "${CHROME:-google-chrome}" --headless --disable-gpu --disable-background-networking \
     --user-data-dir="$tmp/profile" --allow-file-access-from-files --window-size="${run#*:},780" \
-    --virtual-time-budget=6500 --dump-dom "file://$tmp/${run%:*}/index.html" >"$tmp/render.html"
+    --virtual-time-budget=14000 --dump-dom "file://$tmp/${run%:*}/index.html" >"$tmp/render.html"
   grep -o '<body[^>]*>' "$tmp/render.html"
   grep -q 'data-result="pass"' "$tmp/render.html"
 done

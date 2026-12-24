@@ -1,5 +1,19 @@
-import { useState, type FormEvent } from "react";
+import { Archive, Check, FolderDown, KeyRound, LockKeyhole, Server, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
 import { api, isTauriRuntime, type BackupPreview, type TransferResult } from "../api";
+
+const categories = [
+  ["passwords", "Saved passwords"],
+  ["keys", "Private and public keys linked to hosts"],
+  ["defaults", "Default SSH keys, including unused keys"],
+  ["known_hosts", "Trusted hosts (known_hosts)"],
+  ["manual", "Manual SSH config and supported Include files"],
+  ["keepalive", "Global keepalive"],
+  ["preferences", "Theme, tray and startup preferences"],
+] as const;
+
+type Category = typeof categories[number][0];
+const allCategories = categories.map(([id]) => id);
 
 interface Props {
   canImport: boolean;
@@ -10,10 +24,13 @@ interface Props {
 export function BackupDialog({ canImport, onClose, refresh }: Props) {
   const [mode, setMode] = useState<"menu" | "export" | "import">("menu");
   const exporting = mode === "export";
-  const [protect, setProtect] = useState(false);
+  const [included, setIncluded] = useState<Category[]>(allCategories);
+  const [customizing, setCustomizing] = useState(false);
   const [preview, setPreview] = useState<BackupPreview | null>(null);
   const [archive, setArchive] = useState("");
   const [encrypted, setEncrypted] = useState(false);
+  const [manualUnlock, setManualUnlock] = useState(false);
+  const [unlockCode, setUnlockCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<TransferResult | null>(null);
@@ -25,7 +42,7 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
     try {
       if (action === "sync") {
         const summary = await api.syncConfig();
-        setResult({ message: [result?.message, summary].filter(Boolean).join(" "), sync_error: null });
+        setResult({ ...result, message: [result?.message, summary].filter(Boolean).join(" "), sync_error: null });
       } else {
         const count = await api.importSshConfig();
         setResult({ message: count ? `Added ${count} hosts from ~/.ssh/config.` : "No new hosts found in ~/.ssh/config.", sync_error: null });
@@ -49,29 +66,36 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
     setError("");
     try {
       const values = new FormData(form);
-      const passphrase = String(values.get("passphrase") ?? "");
       if (exporting) {
-        if (protect && passphrase !== values.get("confirm")) {
-          throw new Error("Backup passphrases do not match.");
-        }
-        setResult(await api.exportBackup(protect ? {
-          keys: values.has("keys"), defaults: values.has("defaults"),
-          known_hosts: values.has("known_hosts"), manual: values.has("manual"),
-          keepalive: values.has("keepalive"), preferences: values.has("preferences"),
-          omit_passwords: !values.has("passwords"),
-        } : null, passphrase));
+        setResult(await api.exportBackup({
+          keys: included.includes("keys"), defaults: included.includes("defaults"),
+          known_hosts: included.includes("known_hosts"), manual: included.includes("manual"),
+          keepalive: included.includes("keepalive"), preferences: included.includes("preferences"),
+          omit_passwords: !included.includes("passwords"),
+        }));
       } else if (!preview) {
         const file = values.get("backup") as File;
         if (file.size > 16 * 1024 * 1024) throw new Error("Backup exceeds 16 MiB.");
         const text = await file.text();
+        let passphrase = String(values.get("passphrase") ?? "");
+        if (text.startsWith("SSH-KEEPER-1:") && !manualUnlock) {
+          const local = await api.unlockBackup(text);
+          if (!local) {
+            setManualUnlock(true);
+            setError("No local code found. Enter the recovery code or the original backup password.");
+            return;
+          }
+          passphrase = local;
+        }
         setPreview(await api.previewBackup(text, passphrase));
+        setUnlockCode(passphrase);
         setArchive(text);
         return;
       } else {
         const selected = (choice: string) => preview.duplicates
           .filter((_, i) => values.get(`duplicate-${i}`) === choice)
           .map(pair => pair.incoming);
-        setResult(await api.importBackup(archive, passphrase, preview, {
+        setResult(await api.importBackup(archive, unlockCode, preview, {
           use_backup_alias: selected("rename"), keep_both: selected("both"),
           defaults: values.has("defaults"), known_hosts: values.has("known_hosts"),
           keepalive: values.has("keepalive"), preferences: values.has("preferences"),
@@ -88,21 +112,29 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
       }
       setError(String(err));
     } finally {
-      if (preview) await refresh();
+      if (preview) {
+        setUnlockCode("");
+        await refresh();
+      }
       setBusy(false);
     }
   }
 
   return (
     <div className="modal-backdrop">
-      <div className="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="backup-title">
+      <div className={`modal modal-sm${exporting ? " export-modal" : ""}`} role="dialog" aria-modal="true" aria-labelledby="backup-title">
         <div className="modal-header">
-          <h3 id="backup-title">{mode === "menu" ? "Backup & Restore" : exporting ? "Export backup" : preview ? "Review import" : "Import backup"}</h3>
+          <h3 id="backup-title">{mode === "menu" ? "Backup & Restore" : exporting ? (result ? "Backup saved" : "Export backup") : preview ? "Review import" : "Import backup"}</h3>
+          {exporting && <span className="export-badge"><LockKeyhole size={13} />Encrypted</span>}
         </div>
         <form className="modal-body" onSubmit={submit}>
           {result ? (
             <>
               <div role="status" style={{ overflowWrap: "anywhere" }}>{result.message}</div>
+              {result.recovery_code && <>
+                <div className="muted">Save the recovery code separately for another computer or a reinstall. Anyone with both the file and code can read the backup.</div>
+                <RecoveryCode code={result.recovery_code} />
+              </>}
               {result.sync_error && (
                 <div role="alert" className="alert error">
                   The backup operation finished, but SSH config sync failed. {result.sync_error}
@@ -135,46 +167,60 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
           ) : (
             <>
               {exporting ? (
-                <>
-                  <label className="checkbox-row">
-                    <input type="checkbox" checked={protect} disabled={busy}
-                      onChange={event => { setProtect(event.target.checked); setError(""); }} />
-                    Use encrypted migration (.sshk) for keys and settings
-                  </label>
-                  {protect ? (
-                    <>
-                      <div className="muted">
-                        Choose what to include with your hosts. Use a separate passphrase to unlock this file on another device.
-                      </div>
-                      <fieldset className="backup-options" disabled={busy}>
-                        <button type="button" className="btn secondary" onClick={event => {
-                          event.currentTarget.parentElement?.querySelectorAll<HTMLInputElement>("input[type=checkbox]")
-                            .forEach(input => { input.checked = true; });
-                        }}>Select all for migration</button>
-                        <label><input type="checkbox" name="passwords" defaultChecked />Saved passwords</label>
-                        <label><input type="checkbox" name="keys" />IdentityFile keys and public keys</label>
-                        <label><input type="checkbox" name="defaults" />Default SSH keys in ~/.ssh, including unused keys</label>
-                        <label><input type="checkbox" name="known_hosts" defaultChecked />Trusted host keys (known_hosts)</label>
-                        <label><input type="checkbox" name="keepalive" defaultChecked />Global keepalive</label>
-                        <label><input type="checkbox" name="preferences" defaultChecked />Theme, tray and sign-in preferences</label>
-                        <label><input type="checkbox" name="manual" />Manual config and supported Include files</label>
-                      </fieldset>
-                      <div className="muted">Selecting all includes private keys and manual config. Keep the backup passphrase safe. It cannot be recovered.</div>
-                      <label className="field">Backup passphrase (at least 12 characters)
-                        <input type="password" name="passphrase" autoComplete="new-password"
-                          required minLength={12} disabled={busy} />
-                      </label>
-                      <label className="field">Confirm backup passphrase
-                        <input type="password" name="confirm" autoComplete="new-password" required disabled={busy} />
-                      </label>
-                    </>
-                  ) : (
-                    <div role="alert" className="alert error">
-                      Verify with your system account to save hosts and passwords as plain JSON in Downloads.
-                      Anyone with this file can read the saved passwords. Private key files stay on this device.
+                <div className="export-plan">
+                  {!customizing && <div className="export-file">
+                    <span className="export-icon"><Archive size={23} /></span>
+                    <div>
+                      <strong>{included.length === categories.length ? "Full backup" : "Custom backup"}</strong>
+                      <div><FolderDown size={14} /> Downloads · .sshk file</div>
                     </div>
-                  )}
-                </>
+                  </div>}
+                  <div className="export-heading">
+                    <strong>Backup contents</strong>
+                    <button type="button" disabled={busy} aria-expanded={customizing} aria-controls="export-items"
+                      onClick={() => setCustomizing(!customizing)}>
+                      {customizing ? <Check size={15} /> : <SlidersHorizontal size={15} />}
+                      {customizing ? "Done editing" : "Customize"}
+                    </button>
+                  </div>
+                  <div id="export-items">
+                    {customizing ? (
+                      <>
+                        <div className="export-heading">
+                          <span>Host profiles are always included.</span>
+                          <button type="button" disabled={busy || included.length === categories.length}
+                            onClick={() => setIncluded(allCategories)}>Reset all</button>
+                        </div>
+                        {categories.map(([id, label]) => (
+                          <label className="export-toggle" key={id}>
+                            {label}
+                            <input type="checkbox" role="switch" name={id} disabled={busy}
+                              checked={included.includes(id)}
+                              onChange={() => setIncluded(prev => prev.includes(id)
+                                ? prev.filter(item => item !== id) : [...prev, id])} />
+                          </label>
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                        <ExportRow icon={Server} title="SSH hosts" items={["Host profiles", included.includes("passwords") && "saved passwords"]} />
+                        <ExportRow icon={KeyRound} title="Private and public keys" items={[
+                          included.includes("keys") && "Linked keys",
+                          included.includes("defaults") && "Default keys, including unused ones",
+                        ]} />
+                        <ExportRow icon={ShieldCheck} title="SSH configuration" items={[
+                          included.includes("known_hosts") && "Trusted hosts",
+                          included.includes("manual") && "Manual config and Include files",
+                        ]} />
+                        <ExportRow icon={Settings2} title="App settings" items={[
+                          included.includes("keepalive") && "Keepalive",
+                          included.includes("preferences") && "Theme, tray and startup",
+                        ]} />
+                      </>
+                    )}
+                  </div>
+                  <p>Verify with your system account to export. A recovery code lets you restore on other devices.</p>
+                </div>
               ) : (
                 <>
                   <div hidden={!!preview}>
@@ -184,6 +230,7 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
                         onChange={async event => {
                           const file = event.currentTarget.files?.[0];
                           setEncrypted(false);
+                          setManualUnlock(false);
                           setError("");
                           if (!file) return;
                           setBusy(true);
@@ -196,10 +243,18 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
                           }
                         }} />
                     </label>
-                    {encrypted && <label className="field">Backup passphrase
-                      <input type="password" name="passphrase" autoComplete="off" required disabled={busy} />
-                    </label>}
+                    {encrypted && <>
+                      <label className="checkbox-row">
+                        <input type="checkbox" checked={manualUnlock} disabled={busy}
+                          onChange={event => { setManualUnlock(event.target.checked); setError(""); }} />
+                        Use a recovery code or an older backup password
+                      </label>
+                      {manualUnlock ? <label className="field">Recovery code or original backup password
+                        <input type="password" name="passphrase" autoComplete="off" required disabled={busy} />
+                      </label> : <p className="muted">Preview with your system account on the computer that created this backup.</p>}
+                    </>}
                   </div>
+                  {preview && encrypted && !manualUnlock && <RecoveryCode code={unlockCode} />}
                   {preview && <ImportReview plan={preview} busy={busy} />}
                 </>
               )}
@@ -220,6 +275,37 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
       </div>
     </div>
   );
+}
+
+function ExportRow({ icon: Icon, title, items }: {
+  icon: typeof Server; title: string; items: (string | false)[];
+}) {
+  const summary = items.filter(Boolean).join(" · ");
+  if (!summary) return null;
+  return <div className="export-row">
+    <Icon size={18} />
+    <div><strong>{title}</strong><div>{summary}</div></div>
+  </div>;
+}
+
+function RecoveryCode({ code }: { code: string }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!visible) return;
+    const hide = () => setVisible(false);
+    const timer = window.setTimeout(hide, 30000);
+    window.addEventListener("blur", hide);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("blur", hide);
+    };
+  }, [visible]);
+  return <div className="field">
+    <button type="button" className="btn secondary" onClick={() => setVisible(!visible)}>
+      {visible ? "Hide recovery code" : "Show recovery code"}
+    </button>
+    {visible && <input aria-label="Recovery code" readOnly value={code} onFocus={e => e.target.select()} />}
+  </div>;
 }
 
 function ImportReview({ plan, busy }: { plan: BackupPreview; busy: boolean }) {

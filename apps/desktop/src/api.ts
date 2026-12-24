@@ -68,6 +68,7 @@ let mockState: DashboardSnapshot = {
 };
 
 export interface TransferResult {
+  recovery_code?: string;
   message: string;
   sync_error: string | null;
 }
@@ -93,8 +94,9 @@ export interface BackupPreview {
 }
 
 export const api = {
-  exportBackup: (options: Record<string, boolean> | null, passphrase: string) =>
-    invoke<TransferResult>("export_backup", { options, passphrase }),
+  exportBackup: (options: Record<string, boolean>) =>
+    invoke<TransferResult>("export_backup", { options }),
+  unlockBackup: (data: string) => invoke<string | null>("unlock_backup", { data }),
   previewBackup: (data: string, passphrase: string) =>
     invoke<BackupPreview>("preview_backup", { data, passphrase }),
   importBackup: (data: string, passphrase: string, reviewed: BackupPreview, options: Record<string, boolean | FormDataEntryValue[]>) =>

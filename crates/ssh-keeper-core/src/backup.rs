@@ -54,10 +54,8 @@ struct PlainBackup {
 }
 const PLAIN_FORMAT: &str = "SSH-KEEPER-PLAIN-1";
 
-pub fn export(store: &ConfigStore) -> Result<Zeroizing<Vec<u8>>> {
-    export_verified(store, verify_os_user)
-}
-
+// Legacy plaintext fixtures for backwards-compatible import tests.
+#[cfg(test)]
 fn export_verified(
     store: &ConfigStore,
     verify: impl FnOnce(&str) -> Result<()>,
@@ -72,6 +70,7 @@ fn export_verified(
     Ok(data)
 }
 
+#[cfg(test)]
 fn read_entries(store: &ConfigStore) -> Result<Vec<Entry>> {
     Ok(snapshot(store, true)?.0)
 }
@@ -119,14 +118,69 @@ fn legacy_fixture(store: &ConfigStore, passphrase: &str) -> Result<String> {
     encrypt(&read_entries(store)?, passphrase)
 }
 
-pub fn export_encrypted(
+/// Keep the portable V1 format so existing importers can use the generated code.
+pub struct Migration {
+    pub data: Zeroizing<Vec<u8>>,
+    pub key_count: usize,
+    pub recovery_code: Zeroizing<String>,
+}
+
+pub fn export_migration(store: &ConfigStore, options: &ExportOptions) -> Result<Migration> {
+    migration_verified(store, &home_dir()?, options, verify_os_user)
+}
+
+fn migration_verified(
     store: &ConfigStore,
-    passphrase: &str,
+    home: &std::path::Path,
     options: &ExportOptions,
-) -> Result<(Zeroizing<Vec<u8>>, usize)> {
-    let (text, count) =
-        encrypted_verified(store, passphrase, &home_dir()?, options, verify_os_user)?;
-    Ok((Zeroizing::new(text.into_bytes()), count))
+    verify: impl FnOnce(&str) -> Result<()>,
+) -> Result<Migration> {
+    let random = Zeroizing::new(rand::random::<[u8; 24]>());
+    let recovery_code =
+        Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random.as_slice()));
+    let (text, key_count) = encrypted_verified(store, &recovery_code, home, options, verify)?;
+    Ok(Migration {
+        data: Zeroizing::new(text.into_bytes()),
+        key_count,
+        recovery_code,
+    })
+}
+
+// A separate vault namespace, never an SSH credential (user@host:port).
+// Bind the local code to this exact ciphertext, independently of the filename.
+fn migration_key(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("migration-v1-{:x}", Sha256::digest(data))
+}
+
+impl Migration {
+    pub fn remember(&self, store: &ConfigStore) -> Result<()> {
+        let vault = PasswordVault::new(store.clone(), store.load()?.settings.vault_backend);
+        vault.set_password(&migration_key(&self.data), &self.recovery_code)?;
+        Ok(())
+    }
+}
+
+pub fn local_recovery_code(store: &ConfigStore, data: &str) -> Result<Option<String>> {
+    unlock_verified(store, data, verify_os_user)
+}
+
+fn unlock_verified(
+    store: &ConfigStore,
+    data: &str,
+    verify: impl FnOnce(&str) -> Result<()>,
+) -> Result<Option<String>> {
+    ensure!(
+        data.starts_with(PREFIX) && data.len() <= LIMIT,
+        "Invalid encrypted backup"
+    );
+    let vault = PasswordVault::new(store.clone(), store.load()?.settings.vault_backend);
+    let key = migration_key(data.as_bytes());
+    if !vault.presence_lookup()(&key)? {
+        return Ok(None);
+    }
+    verify("Unlock this encrypted SSH Keeper backup on this device")?;
+    vault.get_password(&key)
 }
 
 fn home_dir() -> Result<std::path::PathBuf> {
@@ -696,6 +750,42 @@ mod tests {
         let mode = VaultBackendMode::EncryptedFile;
         store.update_settings(|s| s.vault_backend = mode).unwrap();
         (store.clone(), PasswordVault::new(store, mode))
+    }
+
+    #[test]
+    fn system_migration_requires_verification_and_is_portable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, vault) = setup(&dir);
+        let other = tempfile::tempdir()?;
+        let (target, _) = setup(&other);
+        let host: HostProfile = serde_json::from_value(serde_json::json!({
+            "alias":"lab","user":"bob","hostname":"example.org"
+        }))?;
+        vault.set_password(&host.credential_key(), "saved-password")?;
+        store.upsert_host(host)?;
+        let options = ExportOptions {
+            keepalive: true,
+            ..Default::default()
+        };
+        assert!(
+            migration_verified(&store, dir.path(), &options, |_| anyhow::bail!("cancelled"))
+                .is_err()
+        );
+        let migration = migration_verified(&store, dir.path(), &options, |_| Ok(()))?;
+        let text = std::str::from_utf8(&migration.data)?;
+        assert!(
+            !text.contains("saved-password") && !text.contains(migration.recovery_code.as_str())
+        );
+        migration.remember(&store)?;
+        assert!(unlock_verified(&store, text, |_| anyhow::bail!("cancelled")).is_err());
+        let code = unlock_verified(&store, text, |_| Ok(()))?.unwrap();
+        assert_eq!(code, *migration.recovery_code);
+        assert!(unlock_verified(&target, text, |_| panic!())?.is_none());
+        assert!(unlock_verified(&store, &format!("{text}x"), |_| panic!())?.is_none());
+        let entries = decode(text, &code)?;
+        assert_eq!(entries[0].password.as_deref(), Some("saved-password"));
+        assert!(entries[0].desktop.as_ref().unwrap().keepalive.is_some());
+        Ok(())
     }
 
     #[test]

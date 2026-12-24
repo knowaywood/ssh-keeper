@@ -340,6 +340,8 @@ fn sync_store(store: &ConfigStore) -> Result<String, String> {
 
 #[derive(Serialize)]
 pub struct TransferResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_code: Option<String>,
     message: String,
     sync_error: Option<String>,
 }
@@ -348,10 +350,12 @@ pub struct TransferResult {
 fn finish_transfer(store: &ConfigStore, message: String) -> TransferResult {
     match sync_store(store) {
         Ok(summary) => TransferResult {
+            recovery_code: None,
             message: format!("{message} {summary}"),
             sync_error: None,
         },
         Err(error) => TransferResult {
+            recovery_code: None,
             message,
             sync_error: Some(error),
         },
@@ -635,43 +639,44 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn export_backup(
     app: tauri::AppHandle,
-    options: Option<ssh_keeper_core::backup::ExportOptions>,
-    passphrase: String,
+    options: ssh_keeper_core::backup::ExportOptions,
 ) -> Result<TransferResult, String> {
     use std::io::Write;
     use tauri::Manager;
     let dir = app.path().download_dir().map_err(map_err)?;
     tauri::async_runtime::spawn_blocking(move || {
         let store = ConfigStore::default_store().map_err(map_err)?;
-        let encrypted = options.is_some();
-        let (data, count) = if let Some(options) = options {
-            ssh_keeper_core::backup::export_encrypted(&store, &passphrase, &options)
-                .map_err(|err| format!("{err:#}"))?
-        } else {
-            (ssh_keeper_core::backup::export(&store).map_err(map_err)?, 0)
-        };
-        let extension = if encrypted { "sshk" } else { "sshk.json" };
+        let archive = ssh_keeper_core::backup::export_migration(&store, &options)
+            .map_err(|err| format!("{err:#}"))?;
         fs::create_dir_all(&dir).map_err(map_err)?;
         let path = dir.join(format!(
-            "ssh-keeper-{}.{extension}",
+            "ssh-keeper-{}.sshk",
             Utc::now().format("%Y%m%d-%H%M%S")
         ));
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(map_err)?;
-        file.write_all(&data).map_err(map_err)?;
+        file.write_all(&archive.data).map_err(map_err)?;
         file.as_file().sync_all().map_err(map_err)?;
         file.persist_noclobber(&path).map_err(map_err)?;
-        let message = if encrypted {
-            format!(
-                "Encrypted backup with {count} SSH keys saved to {}.",
-                path.display()
-            )
-        } else {
-            format!(
-                "Unencrypted backup saved to {}. Delete it after transfer.",
-                path.display()
-            )
-        };
-        Ok(finish_transfer(&store, message))
+        let mut message = format!(
+            "Encrypted backup with {} SSH keys saved to {}.",
+            archive.key_count, path.display()
+        );
+        if archive.remember(&store).is_err() {
+            message.push_str(" Local unlock unavailable. Save the recovery code now or this backup will be inaccessible.");
+        }
+        let mut result = finish_transfer(&store, message);
+        result.recovery_code = Some(archive.recovery_code.to_string());
+        Ok(result)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn unlock_backup(data: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::default_store().map_err(map_err)?;
+        ssh_keeper_core::backup::local_recovery_code(&store, &data).map_err(map_err)
     })
     .await
     .map_err(map_err)?

@@ -479,3 +479,87 @@
   margin-top: 10px;
   flex-wrap: wrap;
 }
+
+.modal.export-modal { max-width: 490px; display: flex; flex-direction: column; }
+.export-modal .modal-header { padding: 17px 22px; }
+.export-modal .modal-body { min-height: 0; padding: 18px 22px; gap: 16px; }
+.export-modal .modal-footer { padding-top: 16px; }
+.export-badge, .export-file, .export-file div div, .export-row,
+.export-heading, .export-heading button, .export-toggle {
+  display: flex;
+  align-items: center;
+}
+.export-badge {
+  color: var(--tag-green-text);
+  background: var(--tag-green-bg);
+  padding: 5px 9px;
+  border-radius: 20px;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.export-plan { overflow-y: auto; font-size: 13px; line-height: 1.45; }
+.export-plan > .export-heading:first-child { margin-top: 0; }
+.export-file {
+  gap: 13px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--nav-active-bg);
+}
+.export-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  color: white;
+  background: var(--primary);
+  border-radius: 10px;
+}
+.export-file strong { font-size: 16px; }
+.export-file div div { gap: 6px; color: var(--text-secondary); margin-top: 2px; }
+.export-heading, .export-toggle { justify-content: space-between; gap: 10px; }
+.export-heading { margin: 14px 0 2px; }
+.export-heading strong { font-size: 14px; }
+.export-heading button {
+  padding: 5px 0 5px 6px;
+  background: transparent;
+  border: none;
+  color: var(--nav-active-text);
+  cursor: pointer;
+  gap: 6px;
+  font: inherit;
+  font-weight: 600;
+}
+.export-heading button:hover { text-decoration: underline; }
+.export-heading button:disabled { opacity: .55; cursor: default; }
+.export-row { gap: 13px; padding: 10px 4px; }
+.export-row + .export-row, .export-toggle + .export-toggle { border-top: 1px solid var(--border); }
+.export-row svg { color: var(--muted); flex: none; }
+.export-row div div, .export-plan p, .export-heading span { color: var(--text-secondary); }
+.export-plan p { margin: 10px 0 0; }
+.export-toggle { min-height: 38px; cursor: pointer; }
+.export-toggle input {
+  appearance: none;
+  margin: 0;
+  flex: none;
+  background: var(--border-hover);
+  width: 34px;
+  height: 20px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.export-toggle input::before {
+  content: "";
+  display: block;
+  margin: 3px;
+  width: 14px;
+  height: 14px;
+  background: white;
+  border-radius: 50%;
+}
+.export-toggle input:checked { background: var(--primary); }
+.export-toggle input:checked::before { transform: translateX(14px); }
+@media (forced-colors: active) {
+  .export-toggle input { appearance: auto; }
+  .export-toggle input::before { display: none; }
+}

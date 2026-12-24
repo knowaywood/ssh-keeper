@@ -40,7 +40,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.14/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.15/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
@@ -53,22 +53,19 @@ On Android use **Backup → Export** or **Backup → Import** on the English das
 
 ### Desktop backup and system account verification
 
-Since v0.1.11, **Export Backup** uses your current system account by default. Choose **Verify & Export** and follow the system prompt. Depending on your device, you can use your login password, PIN or biometrics. You do not need to create a backup passphrase for a standard export.
+Choose **Export Backup → Verify & Export** and confirm your system account. The desktop app saves an encrypted `.sshk` file in Downloads. By default it includes host profiles, passwords, linked and default SSH keys (including unused private keys), trusted hosts, supported manual configuration files, keepalive and app preferences. Choose **Customize** to exclude items. Host profiles are always included and every export is encrypted.
 
-| Desktop export | What goes into the file | What you need to import it |
-| --- | --- | --- |
-| Standard (default) · `.sshk.json` | Managed hosts, saved passwords and key paths | No passphrase |
-| **Use encrypted migration** · `.sshk` | Managed hosts and selected items, including optional key files and settings | The separate backup passphrase |
+Earlier `.sshk.json` files can still be imported. They contain readable passwords, so keep them private.
 
-**The default JSON file contains plaintext SSH passwords.** System verification controls who can export the file. Anyone with a copy can read it. Transfer the file privately and delete temporary copies after checking the import. Both formats are saved in Downloads.
+SSH Keeper generates a random recovery code for each encrypted backup and tries to keep it in the local credential vault. Use **Show recovery code** after export and store the code separately from the file. Anyone with both can open the backup. Losing both the local vault and the code makes recovery impossible.
 
-To transfer private keys or settings, enable **Use encrypted migration (.sshk)**. Select individual categories or **Select all for migration**, set a separate passphrase of at least 12 characters and choose **Verify & Export**. Keep the passphrase separate from the file. Existing encrypted backups, including those from v0.1.10, still require their original passphrase.
+For a local restore, select the file and choose **Preview Import**. Confirm your system account to unlock the backup when its code is available locally. The preview also lets you reveal that code again. On another computer or after reinstalling, choose **Use a recovery code or an older backup password**. Enter the generated code, or the original backup password for an older file. Older clients accept the code in their backup password field.
 
-On the destination desktop, choose **Import Backup**, select a trusted file and enter the backup passphrase if prompted. Choose **Preview Import**, review the accounts, key paths, host trust and settings, then select **Import & Sync**. Check the summary for unresolved key paths, skipped records and any manual files to review. The importer checks local files without connecting to servers.
+On the destination desktop, choose **Import Backup** and select a trusted file. Choose **Preview Import**, review the accounts, key paths, host trust and settings, then select **Import & Sync**. Check the summary for unresolved key paths, skipped records and any manual files to review. The importer checks local files without connecting to servers.
 
 If a backup uses a different alias for an existing desktop connection, **Preview Import** compares hostname, username, port and jump route. **Keep local alias** is the default. **Use backup alias** renames the local profile and updates managed jump references. **Keep both** adds the backup profile separately. The two aliases share the saved password for that account. Different ports, users or jump routes remain separate. A first restore into an empty list preserves all distinct aliases in the backup.
 
-**SSH keys** are opt-in. Explicit `IdentityFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
+**SSH keys** are included by default. Explicit `IdentityFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
 
 New hosts and matching accounts missing their key receive restored copies under a fresh `~/.ssh/ssh-keeper-*` directory. On Unix the directory has mode 0700 and keys have mode 0600. Select a matching host to switch to a separate restored key without overwriting its original. Default key installation skips a pair if either local file exists. Conflicting aliases and dependent jump routes are skipped. Existing passwords are preserved. Use updated desktop apps at both ends. Android and older clients ignore the extra desktop data.
 
