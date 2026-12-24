@@ -1,203 +1,46 @@
-name: Build and Release Desktop Installers
-
-on:
-  workflow_dispatch:
-  push:
-    tags:
-      - "v*"
-
+name: Build SSH Keeper v0.1.13 for Apple Silicon
+on: workflow_dispatch
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            label: windows-x64
-            triple: x86_64-pc-windows-msvc
-          - platform: macos-latest
-            label: macos-arm64
-            triple: aarch64-apple-darwin
-          - platform: ubuntu-22.04
-            label: linux-x64
-            triple: x86_64-unknown-linux-gnu
-          - platform: ubuntu-22.04-arm
-            label: linux-arm64
-            triple: aarch64-unknown-linux-gnu
-
-    runs-on: ${{ matrix.platform }}
-
+  macos:
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: 22
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux Tauri dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-
-      - name: Build ssh-keeper CLI & bundled SSH proxy
-        run: cargo build --release
-
-      - name: Stage SSH proxy for embedding on Windows or bundling as a sidecar
-        shell: bash
-        run: |
-          mkdir -p apps/desktop/src-tauri/binaries
-          TRIPLE="${{ matrix.triple }}"
-          if [ "${{ matrix.platform }}" = "windows-latest" ]; then
-            cp target/release/ssh-keeper-wrap.exe "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}.exe"
-          else
-            cp target/release/ssh-keeper-wrap "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
-            chmod +x "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
-          fi
-          ls -lh apps/desktop/src-tauri/binaries/
-
-      - name: Test Windows proxy activation and cleanup
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $expected = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $actual = & ./target/release/ssh-keeper-wrap.exe --ssh-keeper-proxy-version
-          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw "SSH proxy version mismatch" }
-          cargo test -p ssh-keeper-core --lib proxy::
-
-      - name: Install desktop frontend dependencies
-        working-directory: apps/desktop
-        run: npm ci
-
-      - name: Build Tauri desktop app
-        working-directory: apps/desktop
-        shell: bash
-        run: |
-          if [ "${{ matrix.label }}" = "linux-arm64" ]; then
-            npm run tauri build -- --bundles deb
-          else
-            npm run tauri build
-          fi
-
-      - name: Verify Windows installation and update checks
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter '*.exe' | Select-Object -First 1
-          $dest = Join-Path $env:RUNNER_TEMP 'keeper-install-test'
-          $process = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dest" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Windows setup failed" }
-          $expected = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $receipt = Get-Content (Join-Path $dest 'ssh-keeper-installed.version') -Raw
-          if ($receipt.Trim() -ne $expected) { throw "Wrong installation record" }
-          if (Test-Path (Join-Path $dest 'ssh-keeper-proxy.exe')) {
-            throw "Windows still bundles a fixed-path SSH proxy"
-          }
-          cargo test --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol --lib update_status::
-
-      - name: Collect and rename release assets (gui & cli only)
-        shell: bash
-        run: |
-          mkdir -p release-assets
-          LABEL="${{ matrix.label }}"
-          if [ "${{ matrix.platform }}" = "windows-latest" ]; then
-            cp target/release/ssh-keeper.exe "release-assets/ssh-keeper-cli-${LABEL}.exe"
-            EXE_FILE=$(find apps/desktop/src-tauri/target/release/bundle/nsis -type f -name "*.exe" | head -n 1)
-            MSI_FILE=$(find apps/desktop/src-tauri/target/release/bundle/msi -type f -name "*.msi" | head -n 1)
-            [ -n "$EXE_FILE" ] && cp "$EXE_FILE" "release-assets/ssh-keeper-gui-${LABEL}-setup.exe"
-            [ -n "$MSI_FILE" ] && cp "$MSI_FILE" "release-assets/ssh-keeper-gui-${LABEL}.msi"
-          elif [ "${{ matrix.platform }}" = "macos-latest" ]; then
-            cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
-            COPYFILE_DISABLE=1 tar -czf "release-assets/ssh-keeper-gui-${LABEL}.app.tar.gz" \
-              -C apps/desktop/src-tauri/target/release/bundle/macos "SSH Keeper.app"
-            DMG_FILE=$(find apps/desktop/src-tauri/target/release/bundle/dmg -type f -name "*.dmg" | head -n 1)
-            [ -n "$DMG_FILE" ] && cp "$DMG_FILE" "release-assets/ssh-keeper-gui-${LABEL}.dmg"
-          else
-            cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
-            # linuxdeploy also leaves its own *.AppImage tools in this directory.
-            VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
-            BUNDLE=apps/desktop/src-tauri/target/release/bundle
-            ARCH=$(dpkg --print-architecture)
-            if [ "$ARCH" = amd64 ]; then
-              cp "$BUNDLE/appimage/SSH Keeper_${VERSION}_amd64.AppImage" "release-assets/ssh-keeper-gui-${LABEL}.AppImage"
-            fi
-            cp "$BUNDLE/deb/SSH Keeper_${VERSION}_${ARCH}.deb" "release-assets/ssh-keeper-gui-${LABEL}.deb"
-          fi
-          ls -lh release-assets/
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ssh-keeper-${{ matrix.label }}
-          path: release-assets/*
-
-  publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check signing mode
-        id: signing
-        env:
-          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: |
-          echo "enabled=$HAS_KEY" >> "$GITHUB_OUTPUT"
-          if [ "$HAS_KEY" != true ]; then
-            echo "Local signing required. Download all four build artifacts and sign before publishing." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/checkout@v4
+          ref: 2b6aa5e71fcaac5d04bb632031f8c6a86efaf6df
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install pinned Tauri signing CLI
-        working-directory: apps/desktop
-        run: npm ci --ignore-scripts
-
-      - name: Test update manifest with a temporary key
-        run: node --test .github/scripts/sign-updates.test.mjs
-
-      - name: Download all platform assets
-        uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          path: all-assets
-          merge-multiple: true
-
-      - name: Sign updates and generate latest.json
-        if: steps.signing.outputs.enabled == 'true'
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node .github/scripts/sign-updates.mjs
-
-      - name: List release assets
-        if: steps.signing.outputs.enabled == 'true'
-        run: ls -lh all-assets/
-
-      - name: Create GitHub Release
-        if: steps.signing.outputs.enabled == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          targets: aarch64-apple-darwin
+      - name: Build CLI and proxy from the release commit
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" all-assets/* \
-            --repo "${{ github.repository }}" \
-            --title "SSH Keeper $TAG" \
-            --notes "Cross-platform SSH password manager & keepalive helper for VS Code Remote-SSH.
-
-          ### Desktop GUI Installers (Recommended — all components bundled)
-          - **Windows (x64)**: \`ssh-keeper-gui-windows-x64-setup.exe\` or \`ssh-keeper-gui-windows-x64.msi\`
-          - **macOS (Apple Silicon)**: \`ssh-keeper-gui-macos-arm64.dmg\`
-          - **Linux (x64)**: \`ssh-keeper-gui-linux-x64.AppImage\` or \`ssh-keeper-gui-linux-x64.deb\`
-          - **Ubuntu (ARM64)**: \`ssh-keeper-gui-linux-arm64.deb\`
-
-          ### Standalone CLI (Optional, headless)
-          - **Windows**: \`ssh-keeper-cli-windows-x64.exe\`
-          - **macOS**: \`ssh-keeper-cli-macos-arm64\`
-          - **Linux**: \`ssh-keeper-cli-linux-x64\` or \`ssh-keeper-cli-linux-arm64\`"
+          test "$(git rev-parse HEAD)" = 2b6aa5e71fcaac5d04bb632031f8c6a86efaf6df
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/aarch64-apple-darwin/release/ssh-keeper-wrap apps/desktop/src-tauri/binaries/ssh-keeper-proxy-aarch64-apple-darwin
+      - name: Build desktop app
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run tauri build -- --target aarch64-apple-darwin
+      - name: Verify and collect ARM64 installers
+        run: |
+          mkdir release-assets
+          cp target/aarch64-apple-darwin/release/ssh-keeper release-assets/ssh-keeper-cli-macos-arm64
+          bundle=apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle
+          app="$bundle/macos/SSH Keeper.app"
+          test "$(/usr/libexec/PlistBuddy -c Print:CFBundleShortVersionString "$app/Contents/Info.plist")" = 0.1.13
+          for binary in "$app"/Contents/MacOS/* release-assets/ssh-keeper-cli-macos-arm64; do
+            lipo "$binary" -verify_arch arm64
+          done
+          COPYFILE_DISABLE=1 tar -czf release-assets/ssh-keeper-gui-macos-arm64.app.tar.gz -C "$bundle/macos" "SSH Keeper.app"
+          cp "$bundle"/dmg/*.dmg release-assets/ssh-keeper-gui-macos-arm64.dmg
+          hdiutil verify release-assets/ssh-keeper-gui-macos-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssh-keeper-macos-arm64
+          path: release-assets/*
