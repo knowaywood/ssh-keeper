@@ -39,7 +39,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.10/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.11/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
@@ -50,10 +50,20 @@ Plain JSON transfers require SSH Keeper 0.1.8 or later on both devices. Version 
 
 On Android use **Backup → Export** or **Backup → Import** on the English dashboard. The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop, open **Backup & Restore** from **SSH Hosts** or **Keepalive & Security**.
 
-1. On the source desktop, open **Export Backup**. Encryption is on by default. Choose **Select all for migration** to include private keys and manual configuration, or choose individual categories. Confirm a backup passphrase of at least 12 characters.
-2. Choose **Verify & Export** and complete system verification. The encrypted `.sshk` file goes to Downloads. Turning encryption off produces a legacy `.sshk.json` file with all saved passwords in plain text and no bundled keys or desktop settings. Transfer files privately and delete temporary copies after checking the import.
-3. On the destination desktop, open **Import Backup**, choose a trusted file and enter the backup passphrase if prompted. Choose **Preview Import**. Review the accounts, key paths, host trust and settings before selecting **Import & Sync**.
-4. Check the summary for unresolved key paths, skipped records and any manual files to review. The importer checks local files without connecting to servers.
+### Desktop backup and system account verification
+
+Since v0.1.11, **Export Backup** uses your current system account by default. Choose **Verify & Export** and follow the system prompt. Depending on your device, you can use your login password, PIN or biometrics. You do not need to create a backup passphrase for a standard export.
+
+| Desktop export | What goes into the file | What you need to import it |
+| --- | --- | --- |
+| Standard (default) · `.sshk.json` | Managed hosts, saved passwords and key paths | No passphrase |
+| **Use encrypted migration** · `.sshk` | Managed hosts and selected items, including optional key files and settings | The separate backup passphrase |
+
+**The default JSON file contains plaintext SSH passwords.** System verification controls who can export the file. Anyone with a copy can read it. Transfer the file privately and delete temporary copies after checking the import. Both formats are saved in Downloads.
+
+To transfer private keys or settings, enable **Use encrypted migration (.sshk)**. Select individual categories or **Select all for migration**, set a separate passphrase of at least 12 characters and choose **Verify & Export**. Keep the passphrase separate from the file. Existing encrypted backups, including those from v0.1.10, still require their original passphrase.
+
+On the destination desktop, choose **Import Backup**, select a trusted file and enter the backup passphrase if prompted. Choose **Preview Import**, review the accounts, key paths, host trust and settings, then select **Import & Sync**. Check the summary for unresolved key paths, skipped records and any manual files to review. The importer checks local files without connecting to servers.
 
 **SSH keys** are opt-in. Explicit `IdentityFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
 

@@ -10,7 +10,7 @@ interface Props {
 export function BackupDialog({ canImport, onClose, refresh }: Props) {
   const [mode, setMode] = useState<"menu" | "export" | "import">("menu");
   const exporting = mode === "export";
-  const [protect, setProtect] = useState(true);
+  const [protect, setProtect] = useState(false);
   const [preview, setPreview] = useState<BackupPreview | null>(null);
   const [archive, setArchive] = useState("");
   const [encrypted, setEncrypted] = useState(false);
@@ -135,12 +135,12 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
                   <label className="checkbox-row">
                     <input type="checkbox" checked={protect} disabled={busy}
                       onChange={event => { setProtect(event.target.checked); setError(""); }} />
-                    Encrypt backup (recommended)
+                    Use encrypted migration (.sshk) for keys and settings
                   </label>
                   {protect ? (
                     <>
                       <div className="muted">
-                        All managed hosts are included. Choose what else to save in the .sshk file.
+                        Choose what to include with your hosts. Use a separate passphrase to unlock this file on another device.
                       </div>
                       <fieldset className="backup-options" disabled={busy}>
                         <button type="button" className="btn secondary" onClick={event => {
@@ -166,9 +166,8 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
                     </>
                   ) : (
                     <div role="alert" className="alert error">
-                      Anyone with this file can read all saved SSH passwords. After system verification,
-                      SSH Keeper will save a plain JSON file in Downloads. Transfer it privately and
-                      delete it when you’re done. Key files stay on this device.
+                      Verify with your system account to save hosts and passwords as plain JSON in Downloads.
+                      Anyone with this file can read the saved passwords. Private key files stay on this device.
                     </div>
                   )}
                 </>
