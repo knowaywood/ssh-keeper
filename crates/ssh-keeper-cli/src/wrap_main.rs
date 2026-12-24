@@ -102,8 +102,9 @@ fn run_wrapper_mode() -> Result<i32> {
 
     let mut cmd = Command::new(&real_ssh);
     cmd.env_remove(record::KEY_ENV);
-    let observe_login = (state.settings.auto_record_passwords || matched_host.is_some())
-        && jump.is_none()
+    let proxied = jump.is_some_and(|j| !j.eq_ignore_ascii_case("none"));
+    let record_passwords = state.settings.auto_record_passwords && !proxied;
+    let observe_login = (record_passwords || matched_host.is_some())
         && parsed.host.is_some()
         && !args.iter().any(|a| {
             a.starts_with("-q")
@@ -118,7 +119,8 @@ fn run_wrapper_mode() -> Result<i32> {
             store.clone(),
             state_file_path.clone(),
             matched_host.as_ref().map(|h| h.credential_key()),
-            state.settings.auto_record_passwords,
+            record_passwords,
+            proxied,
         )
     });
     cmd.args(&final_args)

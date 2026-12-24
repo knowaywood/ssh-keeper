@@ -64,7 +64,9 @@ pub fn relay(
                 if line.len() < 2048 {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         // Do not reinterpret remote command stderr as a login failure.
-                        if !authenticated {
+                        if !authenticated
+                            && !recorder.as_ref().is_some_and(|r| r.gateway_result(text))
+                        {
                             if let Some(next) = classify(text) {
                                 if matches!(next, Failure::Denied(_)) {
                                     recorder = None;

@@ -40,6 +40,7 @@ pub struct PasswordVault {
 enum WriteMode {
     Manual,
     Insert { paused: bool },
+    FirstLogin,
     Confirmed(u64),
 }
 
@@ -60,7 +61,7 @@ impl PasswordVault {
 
     pub(crate) fn insert_password(&self, key: &str, password: &str) -> Result<bool> {
         Ok(self
-            .write_password(key, password, WriteMode::Insert { paused: false })?
+            .write_password(key, password, WriteMode::FirstLogin)?
             .is_some())
     }
 
@@ -80,7 +81,9 @@ impl PasswordVault {
         let mut gate = AuthGate::acquire(&self.store, key)?;
         let _lock = self.store.lock("vault.lock")?;
         match mode {
-            WriteMode::Insert { .. } if gate.is_paused() || self.get_password(key)?.is_some() => {
+            WriteMode::FirstLogin | WriteMode::Insert { .. }
+                if gate.is_paused() || self.get_password(key)?.is_some() =>
+            {
                 return Ok(None)
             }
             WriteMode::Confirmed(revision) => {
@@ -125,7 +128,9 @@ impl PasswordVault {
             }
         };
         let backend = backend?;
-        gate.changed(matches!(mode, WriteMode::Insert { paused: true }))?;
+        let verified =
+            matches!(mode, WriteMode::FirstLogin | WriteMode::Confirmed(_)).then_some(self.mode);
+        gate.changed(matches!(mode, WriteMode::Insert { paused: true }), verified)?;
         Ok(Some(backend))
     }
 
@@ -158,7 +163,7 @@ impl PasswordVault {
                 }
             }
         }
-        gate.changed(false)
+        gate.changed(false, None)
     }
 
     /// Keep only key names for the lifetime of one dashboard refresh.

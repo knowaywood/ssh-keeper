@@ -48,6 +48,7 @@ pub struct Recorder {
     store: ConfigStore,
     path: PathBuf,
     expected: Option<String>,
+    proxied: bool,
 }
 impl Recorder {
     pub fn new(
@@ -57,6 +58,7 @@ impl Recorder {
         path: PathBuf,
         expected: Option<String>,
         record: bool,
+        proxied: bool,
     ) -> Self {
         let key = rand::random::<[u8; 32]>();
         if record {
@@ -68,7 +70,15 @@ impl Recorder {
             store,
             path,
             expected,
+            proxied,
         }
+    }
+
+    // OpenSSH may relay a gateway's diagnostics before authenticating the target.
+    pub fn gateway_result(&self, line: &str) -> bool {
+        self.proxied
+            && line.starts_with("Authenticated to ")
+            && !line.contains(" (via proxy) using ")
     }
 
     pub fn observe(
@@ -95,36 +105,45 @@ impl Recorder {
         }
     }
 
+    // OpenSSH includes the port for direct connections. With ProxyJump
+    // the configured target and the matching askpass attempt identify it.
+    fn password_endpoint<'a>(&self, line: &'a str) -> Option<(&'a str, Option<u16>)> {
+        let destination = line
+            .strip_prefix("Authenticated to ")?
+            .strip_suffix(") using \"password\".")?;
+        let (host, endpoint) = destination.rsplit_once(" (")?;
+        if self.proxied {
+            return (endpoint == "via proxy").then_some((host, None));
+        }
+        let (ip, actual) = endpoint.strip_prefix('[')?.rsplit_once("]:")?;
+        ip.parse::<std::net::IpAddr>().ok()?;
+        let port = actual.parse::<u16>().ok()?;
+        (port != 0 && self.args.port.is_none_or(|p| p == port)).then_some((host, Some(port)))
+    }
+
+    fn authenticated_target(&self, name: &str, actual_port: Option<u16>) -> Option<&str> {
+        let key = self.expected.as_deref()?;
+        let (identity, port) = key.rsplit_once(':')?;
+        let (user, host) = identity.rsplit_once('@')?;
+        let port = port.parse::<u16>().ok()?;
+        (host.eq_ignore_ascii_case(name)
+            && self.args.user.as_deref().is_none_or(|u| u == user)
+            && actual_port.or(self.args.port).is_none_or(|p| p == port))
+        .then_some(key)
+    }
+
     fn finish(self, line: &str) -> Result<()> {
-        let pending = crate::askpass::pending(&self.path)?;
+        let endpoint = self.password_endpoint(line);
+        let authenticated = endpoint.and_then(|(host, port)| self.authenticated_target(host, port));
+        let pending = crate::askpass::pending(&self.path, &self.store, authenticated);
         crate::askpass::release(&self.path, &self.store)?;
-        let Some(blob) = pending else {
-            return Ok(());
-        };
-        let Some(result) = line
-            .strip_prefix("Authenticated to ")
-            .and_then(|v| v.strip_suffix(") using \"password\"."))
+        // Recording a typed response still requires a direct, explicit endpoint.
+        let (Some(blob), Some((host, Some(port))), Some(alias)) =
+            (pending?, endpoint, self.args.host)
         else {
             return Ok(());
         };
-        let Some((host, endpoint)) = result.split_once(" ([") else {
-            return Ok(());
-        };
-        let Some((ip, port)) = endpoint.rsplit_once("]:") else {
-            return Ok(());
-        };
-        let Ok(port) = port.parse::<u16>() else {
-            return Ok(());
-        };
-        let Some(alias) = self.args.host else {
-            return Ok(());
-        };
-        if !valid(&alias)
-            || !valid(host)
-            || ip.parse::<std::net::IpAddr>().is_err()
-            || port == 0
-            || self.args.port.is_some_and(|p| p != port)
-        {
+        if !valid(&alias) || !valid(host) {
             return Ok(());
         }
         let Some((nonce, data)) = blob.split_at_checked(12) else {

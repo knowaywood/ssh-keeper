@@ -170,6 +170,7 @@ pub struct AppState {
 #[serde(rename_all = "snake_case")]
 pub enum CredentialStatus {
     Saved,
+    Verified,
     Paused,
     Missing,
     VaultError,

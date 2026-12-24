@@ -205,6 +205,7 @@ exit 7"#
             .credential_key(),
         FRESH
     );
+    assert!(verified(&store, FRESH));
     assert_eq!(
         vault.get_password(FRESH).unwrap().as_deref(),
         Some("corrected-input")
@@ -290,6 +291,7 @@ printf 'Authenticated to target.test ([2001:db8::1]:2222) using "{method}".\r\n'
             0,
         );
         let updated = accept && method == "password";
+        assert_eq!(verified(&store, KEY), updated);
         assert_eq!(
             vault.get_password(KEY).unwrap().unwrap(),
             if updated { "replacement" } else { "saved-test" }
@@ -378,6 +380,7 @@ exit 255"#,
         255,
     );
     assert!(!AuthGate::paused(&store, KEY).unwrap());
+    assert!(verified(&store, KEY));
 }
 
 #[test]
@@ -453,4 +456,85 @@ fn explicit_user_respects_alias_endpoint_and_port() {
         .find_host_by_target("alternate", Some("alice"), None)
         .unwrap()
         .is_none());
+}
+
+fn verified(store: &ConfigStore, key: &str) -> bool {
+    AuthGate::saved_status(store, key, VaultBackendMode::EncryptedFile).unwrap()
+        == ssh_keeper_core::CredentialStatus::Verified
+}
+
+#[test]
+fn only_a_matching_password_result_verifies_the_saved_revision() {
+    for (line, expected) in [
+        (
+            r#"Authenticated to target.test ([192.0.2.2]:2222) using "password"."#,
+            true,
+        ),
+        (
+            r#"Authenticated to target.test ([192.0.2.2]:22) using "password"."#,
+            false,
+        ),
+        (
+            r#"Authenticated to other.test ([192.0.2.2]:2222) using "password"."#,
+            false,
+        ),
+        (
+            r#"Authenticated to target.test ([192.0.2.2]:2222) using "publickey"."#,
+            false,
+        ),
+        (
+            r#"Authenticated using "password" with partial success.
+Authenticated to target.test ([192.0.2.2]:2222) using "password"."#,
+            false,
+        ),
+        ("", false),
+    ] {
+        let (_dir, store, vault) = setup();
+        store
+            .update_settings(|s| s.auto_record_passwords = false)
+            .unwrap();
+        assert!(!verified(&store, KEY));
+        run(
+            &store,
+            &format!(
+                r#"test "$("$SSH_ASKPASS" "alice@target.test's password:")" = saved-test
+echo '{line}' >&2"#
+            ),
+            &["target"],
+            0,
+        );
+        assert_eq!(verified(&store, KEY), expected, "{line}");
+        vault.set_password(KEY, "changed").unwrap();
+        assert!(!verified(&store, KEY));
+    }
+}
+
+#[test]
+fn proxy_login_requires_target_autofill_and_target_password_success() {
+    for (target, method, expected) in [
+        (false, "password", false),
+        (true, "publickey", false),
+        (true, "password", true),
+    ] {
+        let (_dir, store, vault) = setup();
+        vault.set_password("bob@jump.test:22", "jump-test").unwrap();
+        let prompt = if target {
+            r#"test "$("$SSH_ASKPASS" "alice@target.test's password:")" = saved-test"#
+        } else {
+            ":"
+        };
+        run(
+            &store,
+            &format!(
+                r#"test "$("$SSH_ASKPASS" "bob@jump.test's password:")" = jump-test
+echo 'Authenticated to jump.test ([192.0.2.1]:22) using "password".' >&2
+{prompt}
+echo 'Authenticated to target.test (via proxy) using "{method}".' >&2"#
+            ),
+            &["-J", "jump", "target"],
+            0,
+        );
+        assert_eq!(verified(&store, KEY), expected);
+        assert!(!verified(&store, "bob@jump.test:22"));
+    }
 }

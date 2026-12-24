@@ -19,6 +19,8 @@ pub struct Session {
     allowed: BTreeSet<String>,
     recovery: Option<(String, u64, ssh_keeper_core::VaultBackendMode)>,
     attempts: BTreeMap<String, Option<u64>>,
+    #[serde(default)]
+    last_fill: Option<(String, ssh_keeper_core::VaultBackendMode)>,
     cancelled: bool,
     pending: Option<Vec<u8>>,
 }
@@ -137,6 +139,7 @@ impl Session {
             let vault = PasswordVault::new(store.clone(), settings.vault_backend);
             match vault.get_password(&key) {
                 Ok(Some(pw)) if !pw.is_empty() => {
+                    self.last_fill = Some((key.clone(), settings.vault_backend));
                     self.attempts.insert(key, Some(gate.revision()));
                     return Ok(Some(pw));
                 }
@@ -171,10 +174,21 @@ pub fn release(path: &Path, store: &ConfigStore) -> Result<()> {
     Ok(())
 }
 
-pub fn pending(path: &Path) -> Result<Option<Vec<u8>>> {
+pub fn pending(
+    path: &Path,
+    store: &ConfigStore,
+    authenticated: Option<&str>,
+) -> Result<Option<Vec<u8>>> {
     let mut file = File::options().read(true).write(true).open(path)?;
     file.lock()?;
     let mut session: Session = serde_json::from_reader(&file)?;
+    if let Some((key, backend)) = session.last_fill.as_ref() {
+        if !session.cancelled && authenticated == Some(key.as_str()) {
+            if let Some(Some(revision)) = session.attempts.get(key) {
+                AuthGate::acquire(store, key)?.accept(session.id, *revision, *backend)?;
+            }
+        }
+    }
     let pending = session.pending.take();
     if pending.is_some() {
         file.rewind()?;
@@ -191,6 +205,7 @@ pub fn run() -> Result<i32> {
     file.try_lock().context("Another prompt is active")?;
     let mut session: Session = serde_json::from_reader(&file)?;
     session.pending = None;
+    session.last_fill = None;
     session.recovery = None;
     let result = session.ask(&text, &ConfigStore::default_store()?);
     if !matches!(result, Ok(Some(_))) {

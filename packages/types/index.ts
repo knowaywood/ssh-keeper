@@ -38,7 +38,7 @@ export interface HostProfile {
 export interface HostView {
   profile: HostProfile;
   has_password: boolean;
-  credential_status: "paused" | "saved" | "missing" | "vault_error" | "status_error";
+  credential_status: "paused" | "saved" | "verified" | "missing" | "vault_error" | "status_error";
   credential_key: string;
   effective_keepalive: KeepaliveConfig;
 }

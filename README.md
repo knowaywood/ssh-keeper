@@ -8,6 +8,7 @@ A cross-platform (Windows / macOS / Linux) SSH password manager and keepalive he
   - Only standard password prompts for a matching managed host or jump host can use a saved password. OTP, private key and ambiguous prompts stay manual.
   - With automatic recording enabled, a direct OpenSSH connection can add a new host and password after a matching password authentication result. Replacing a paused password requires explicit confirmation after a successful password retry. Pending responses use per-session encryption.
   - Recording requests verbose OpenSSH diagnostics on eligible direct connections. Unimported aliases that resolve to a different hostname, jump hosts, quiet mode, custom log settings, ambiguous prompts and unsupported diagnostic formats may require manual saving. Disable automatic recording in Settings to save only via the host editor or CLI.
+  - **Saved · Unverified** means SSH Keeper has a password but has not observed it succeed. Open a fresh session from **Terminal** in SSH Keeper or through the managed VS Code integration. **Saved · Verified** appears when OpenSSH confirms password authentication for that account. Return to the desktop window to refresh. The status records a past success and resets when you replace the password. Ordinary system SSH sessions outside the wrapper, TCP checks, key-only logins and reused sessions cannot verify a password. With ProxyJump, the target must report its own password success. Quiet or redirected SSH diagnostics can prevent detection.
   - A repeated password request or matching final authentication denial pauses autofill across aliases. After a successful retry, confirm the update to resume or save a password manually. Declining leaves the old credential paused. A saved password can be retried manually once. Cancellation or a rejected correction suppresses further prompts for 30 seconds. Concurrent windows share an in-flight guard that expires after 60 seconds if no authentication result or process exit is observed.
 - **Opt-In SSH Keepalive**
   - Disabled by default; toggle global keepalive with one click or override per host.
@@ -39,7 +40,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.13/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.14/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.

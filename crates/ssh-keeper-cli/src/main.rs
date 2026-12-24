@@ -318,8 +318,13 @@ fn handle_host(store: &ConfigStore, action: HostCommands) -> Result<()> {
                 let has_pw = match lookup(&key) {
                     Err(_) => "vault error",
                     Ok(false) => "none",
-                    Ok(true) if ssh_keeper_core::auth::AuthGate::paused(store,&key)? => "paused",
-                    Ok(true) => "saved",
+                    Ok(true) => match ssh_keeper_core::auth::AuthGate::saved_status(
+                        store, &key, state.settings.vault_backend,
+                    )? {
+                        ssh_keeper_core::CredentialStatus::Paused => "paused",
+                        ssh_keeper_core::CredentialStatus::Verified => "verified",
+                        _ => "saved",
+                    },
                 };
                 let ka = h.effective_keepalive(&state.settings.default_keepalive);
                 let ka_str = if ka.enabled {

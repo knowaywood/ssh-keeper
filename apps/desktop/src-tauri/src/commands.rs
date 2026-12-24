@@ -207,9 +207,13 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
             let key = profile.credential_key();
             let status = match has_password(&key) {
                 Err(_) => CredentialStatus::VaultError,
-                Ok(saved) => CredentialStatus::from_saved(saved, || {
-                    ssh_keeper_core::auth::AuthGate::paused(&store, &key).ok()
-                }),
+                Ok(false) => CredentialStatus::Missing,
+                Ok(true) => ssh_keeper_core::auth::AuthGate::saved_status(
+                    &store,
+                    &key,
+                    state.settings.vault_backend,
+                )
+                .unwrap_or(CredentialStatus::StatusError),
             };
             HostView::new(profile, status, &state.settings.default_keepalive)
         })
