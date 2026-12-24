@@ -1,5 +1,9 @@
 mod commands;
 mod tray;
+#[cfg(any(windows, test))]
+mod update_status;
+#[cfg(windows)]
+mod windows_proxy;
 #[cfg(windows)]
 mod windows_tray;
 
@@ -7,6 +11,8 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let _ = windows_proxy::path();
     #[cfg(windows)]
     if std::env::args_os().any(|arg| arg == "--tray") {
         match windows_tray::run() {

@@ -50,7 +50,7 @@ jobs:
       - name: Build ssh-keeper CLI & bundled SSH proxy
         run: cargo build --release
 
-      - name: Stage bundled SSH proxy for Tauri externalBin
+      - name: Stage SSH proxy for embedding on Windows or bundling as a sidecar
         shell: bash
         run: |
           mkdir -p apps/desktop/src-tauri/binaries
@@ -62,6 +62,15 @@ jobs:
             chmod +x "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
           fi
           ls -lh apps/desktop/src-tauri/binaries/
+
+      - name: Test Windows proxy activation and cleanup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $expected = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $actual = & ./target/release/ssh-keeper-wrap.exe --ssh-keeper-proxy-version
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw "SSH proxy version mismatch" }
+          cargo test -p ssh-keeper-core --lib proxy::
 
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop
@@ -76,6 +85,22 @@ jobs:
           else
             npm run tauri build
           fi
+
+      - name: Verify Windows installation and update checks
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter '*.exe' | Select-Object -First 1
+          $dest = Join-Path $env:RUNNER_TEMP 'keeper-install-test'
+          $process = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dest" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Windows setup failed" }
+          $expected = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $receipt = Get-Content (Join-Path $dest 'ssh-keeper-installed.version') -Raw
+          if ($receipt.Trim() -ne $expected) { throw "Wrong installation record" }
+          if (Test-Path (Join-Path $dest 'ssh-keeper-proxy.exe')) {
+            throw "Windows still bundles a fixed-path SSH proxy"
+          }
+          cargo test --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol --lib update_status::
 
       - name: Collect and rename release assets (gui & cli only)
         shell: bash

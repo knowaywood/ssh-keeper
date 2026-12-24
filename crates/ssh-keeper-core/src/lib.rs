@@ -6,6 +6,8 @@ pub mod launcher;
 pub mod model;
 #[cfg(feature = "desktop")]
 pub mod os_auth;
+#[cfg(all(feature = "desktop", any(windows, test)))]
+pub mod proxy;
 pub mod ssh_args;
 pub mod ssh_config;
 #[cfg(feature = "desktop")]

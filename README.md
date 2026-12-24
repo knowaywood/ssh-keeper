@@ -39,7 +39,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.11/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.12/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
@@ -97,6 +97,12 @@ Double-click the Windows tray icon, select **Open SSH Keeper** in the tray menu,
 
 Users of v0.1.1 and earlier must run the new installer once. Keep the same installation format. From v0.1.4 onward, select **Check Updates → Update & Restart**. SSH Keeper verifies the package signature and version before installing. A system permission prompt may appear. Saved hosts and credentials stay in place.
 
+Starting with v0.1.12, Windows builds embed the proxy in the desktop app. At startup the app verifies a versioned copy under the SSH Keeper configuration directory and switches new terminal sessions and existing SSH Keeper bindings in VS Code to it. Custom SSH paths stay unchanged. If the new proxy fails verification, the app uses the previous verified copy when available. While running, SSH Keeper retries cleanup of busy versions every minute. It also retries on the next launch. Windows in-app updates run quietly after you select **Update & Restart**.
+
+The sidebar shows the running desktop version. On Windows, an in-app update is confirmed after restart only when the requested version is running and the bundled SSH proxy passes its checksum and version checks. EXE installers also record their version at the end of setup. If installation is interrupted, follow the warning in the app and rerun the matching installer if necessary. MSI installations use the running version and proxy checks without the EXE completion record.
+
+When moving from an older installer, Windows may still need to remove the old proxy once. If Windows Setup cannot write `ssh-keeper-proxy.exe`, save your remote work, disconnect VS Code Remote-SSH, exit SSH Keeper terminal sessions and quit SSH Keeper from the tray. Choose **Retry**. If it still fails, cancel setup, check write access to the installation folder and rerun the same installer. Avoid **Ignore**, which can leave an older proxy installed.
+
 The release workflow signs Windows NSIS and MSI installers, the macOS app archive, and Linux AppImage and DEB packages. It also keeps the manual installer links in `latest.json` for older clients. The macOS DMG is for manual installation.
 
 For automatic publishing, set the GitHub Actions secret `TAURI_SIGNING_PRIVATE_KEY` to the private key matching the public key in `apps/desktop/src-tauri/tauri.conf.json`. For an encrypted key, set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` too. Back up the key securely and reuse it across releases. The tag must match the desktop Cargo and Tauri versions.
@@ -115,6 +121,13 @@ npm install
 npm run tauri dev     # development mode
 # or
 npm run tauri build   # production installer
+```
+
+On Windows x64, stage the embedded proxy after step 1. Run these commands in PowerShell from the repository root and repeat after changing the CLI or bumping the version.
+
+```powershell
+New-Item -ItemType Directory -Force apps/desktop/src-tauri/binaries
+Copy-Item target/release/ssh-keeper-wrap.exe apps/desktop/src-tauri/binaries/ssh-keeper-proxy-x86_64-pc-windows-msvc.exe
 ```
 
 ## Multiple accounts on one server

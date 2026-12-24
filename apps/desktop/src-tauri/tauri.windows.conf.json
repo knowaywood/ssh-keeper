@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "externalBin": [],
+    "windows": { "nsis": { "installerHooks": "installer-hooks.nsh" } }
+  },
+  "plugins": {
+    "updater": {
+      "windows": { "installMode": "quiet" }
+    }
+  }
+}

@@ -53,6 +53,8 @@ export interface VscodeStatusView {
 
 export interface DashboardSnapshot {
   app_version: string;
+  update_verified?: boolean;
+  installation_warning?: string | null;
   config_dir: string;
   settings: AppSettings;
   hosts: HostView[];

@@ -27,6 +27,14 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<i32> {
+    // The desktop checks a freshly extracted proxy before switching clients.
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--ssh-keeper-proxy-version")])
+    {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
     if env::var(ENV_ASKPASS_MODE).ok().as_deref() == Some("1") {
         return askpass::run();
     }
@@ -173,20 +181,32 @@ fn run_wrapper_mode() -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// On Windows, OpenSSH can fail to invoke `SSH_ASKPASS` when the path contains spaces
-/// (for example `C:\Program Files\SSH Keeper\ssh-keeper-proxy.exe`).
-/// If the current executable path contains spaces, mirror it into a space-free path.
+/// Keep askpass on the same executable as its SSH session. Use the short
+/// Windows path where available, avoiding a shared, replaceable temp copy.
+#[cfg(windows)]
+fn ensure_space_free_askpass_path(self_exe: &Path, _store: &ConfigStore) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    if !self_exe.to_string_lossy().contains(' ') {
+        return self_exe.to_owned();
+    }
+    let long: Vec<_> = self_exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = vec![0u16; 32768];
+    // Both buffers remain valid and the input has a terminating NUL.
+    let len = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) }
+        as usize;
+    if len == 0 || len >= short.len() {
+        return self_exe.to_owned();
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&short[..len]))
+}
+
+#[cfg(not(windows))]
 fn ensure_space_free_askpass_path(self_exe: &Path, store: &ConfigStore) -> PathBuf {
-    let path_str = self_exe.to_string_lossy();
-    if !path_str.contains(' ') {
+    if !self_exe.to_string_lossy().contains(' ') {
         return self_exe.to_path_buf();
     }
-
-    let bin_name = if cfg!(windows) {
-        "ssh-keeper-proxy.exe"
-    } else {
-        "ssh-keeper-proxy"
-    };
+    let bin_name = "ssh-keeper-proxy";
 
     // Try config_dir first if it has no spaces, otherwise fall back to system temp dir.
     let target_dir = if !store.config_dir().to_string_lossy().contains(' ') {

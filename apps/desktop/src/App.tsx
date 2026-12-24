@@ -82,6 +82,9 @@ export const App: React.FC = () => {
     try {
       const data = await api.getDashboard();
       setSnapshot(data);
+      if (data.update_verified) {
+        showToast("ok", `Updated to v${data.app_version}. SSH proxy verified.`);
+      }
       setSettingsDraft(data.settings);
     } catch (err) {
       showToast("err", `Failed to load configuration: ${err}`);
@@ -382,6 +385,8 @@ export const App: React.FC = () => {
       setUpdateInfo(info);
       if (info.has_update) {
         setUpdateModalOpen(true);
+      } else if (snapshot.installation_warning) {
+        showToast("err", "Installation not verified. See the warning above.");
       } else {
         showToast("ok", `You are on the latest version (v${snapshot.app_version})`);
       }
@@ -515,14 +520,22 @@ export const App: React.FC = () => {
             ? "Checking..."
             : updateInfo?.has_update
             ? `Update Available (v${updateInfo.latest_version})`
+            : snapshot.installation_warning
+            ? "Retry Update Check"
             : `Check Updates (v${snapshot.app_version})`}
         </button>
       </aside>
 
       <main className="main">
+        {snapshot.installation_warning && (
+          <div role="alert" className="alert error installation-warning">
+            <strong>Installation not verified</strong>
+            <div>{snapshot.installation_warning}</div>
+          </div>
+        )}
         {toast && (
           <div className={`toast ${toast.type}`}>
-            <CheckCircle2 size={16} />
+            {toast.type === "ok" ? <CheckCircle2 size={16} /> : <X size={16} />}
             <span>{toast.text}</span>
           </div>
         )}

@@ -414,6 +414,12 @@
   font-size: 13px;
 }
 
+.installation-warning {
+  max-width: 980px;
+  margin: 0 auto 16px;
+  overflow-wrap: anywhere;
+}
+
 .toast {
   position: fixed;
   right: 22px;

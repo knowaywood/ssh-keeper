@@ -1,3 +1,4 @@
+#[cfg(not(windows))]
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -26,6 +27,10 @@ pub struct VscodeStatusView {
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardSnapshot {
     pub app_version: String,
+    #[cfg(windows)]
+    pub update_verified: bool,
+    #[cfg(windows)]
+    pub installation_warning: Option<String>,
     pub config_dir: String,
     pub settings: AppSettings,
     pub hosts: Vec<HostView>,
@@ -53,12 +58,14 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+#[cfg(windows)]
 fn resolve_wrapper_path() -> Option<PathBuf> {
-    let bin_names: &[&str] = if cfg!(windows) {
-        &["ssh-keeper-proxy.exe", "ssh-keeper-wrap.exe"]
-    } else {
-        &["ssh-keeper-proxy", "ssh-keeper-wrap"]
-    };
+    crate::windows_proxy::path().ok()
+}
+
+#[cfg(not(windows))]
+fn resolve_wrapper_path() -> Option<PathBuf> {
+    let bin_names = &["ssh-keeper-proxy", "ssh-keeper-wrap"];
 
     // 1. Check sibling directory of the desktop executable (Tauri externalBin places it here)
     if let Ok(exe) = env::current_exe() {
@@ -98,15 +105,12 @@ fn resolve_wrapper_path() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
 fn ensure_space_free_wrapper(src: &PathBuf, store: &ConfigStore) -> PathBuf {
     if !src.to_string_lossy().contains(' ') {
         return src.clone();
     }
-    let bin_name = if cfg!(windows) {
-        "ssh-keeper-proxy.exe"
-    } else {
-        "ssh-keeper-proxy"
-    };
+    let bin_name = "ssh-keeper-proxy";
     let target_dir = if !store.config_dir().to_string_lossy().contains(' ') {
         store.config_dir().to_path_buf()
     } else {
@@ -136,6 +140,15 @@ fn build_vscode_status() -> VscodeStatusView {
     let wrapper = resolve_wrapper_path();
     let wrapper_exists = wrapper.as_ref().is_some_and(|p| p.exists());
     let wrapper_str = wrapper.map(|p| p.to_string_lossy().to_string());
+    #[cfg(windows)]
+    let is_bound = current
+        .as_ref()
+        .zip(wrapper_str.as_ref())
+        .is_some_and(|(a, b)| {
+            a.replace('/', "\\")
+                .eq_ignore_ascii_case(&b.replace('/', "\\"))
+        });
+    #[cfg(not(windows))]
     let is_bound = match (&current, &wrapper_str) {
         (Some(cur), Some(w)) => {
             cur == w || cur.contains("ssh-keeper-proxy") || cur.contains("ssh-keeper-wrap")
@@ -159,6 +172,7 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
     let mut state = store.load().map_err(map_err)?;
 
     // Keep the space-free mirrored ssh-keeper-proxy up to date after an in-place upgrade.
+    #[cfg(not(windows))]
     if let Some(raw_wrapper) = resolve_wrapper_path() {
         let _ = ensure_space_free_wrapper(&raw_wrapper, &store);
     }
@@ -201,7 +215,13 @@ pub fn get_dashboard() -> Result<DashboardSnapshot, String> {
         })
         .collect();
 
+    #[cfg(windows)]
+    let verification = crate::windows_proxy::verify_installation(&store);
     Ok(DashboardSnapshot {
+        #[cfg(windows)]
+        update_verified: matches!(verification, Ok(true)),
+        #[cfg(windows)]
+        installation_warning: verification.err(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         config_dir: store.config_dir().to_string_lossy().to_string(),
         settings: state.settings,
@@ -351,11 +371,14 @@ pub fn toggle_vscode_binding(enable: bool) -> Result<VscodeStatusView, String> {
     let settings_path = default_vscode_settings_path().map_err(map_err)?;
 
     if enable {
+        #[cfg(windows)]
+        let wrapper = crate::windows_proxy::path()?;
+        #[cfg(not(windows))]
         let raw_wrapper = resolve_wrapper_path().ok_or_else(|| {
             "Bundled ssh-keeper-proxy executable not found. Please reinstall the desktop app."
                 .to_string()
         })?;
-        // Mirror to a space-free path if the install directory contains spaces (common on Windows).
+        #[cfg(not(windows))]
         let wrapper = ensure_space_free_wrapper(&raw_wrapper, &store);
         let prev = bind_vscode_ssh(&settings_path, &wrapper).map_err(map_err)?;
         if prev.as_deref() != wrapper.to_str() {
@@ -394,6 +417,9 @@ pub fn open_in_vscode(alias: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_in_terminal(alias: String) -> Result<(), String> {
     let host = host_for_launch(&alias)?;
+    #[cfg(windows)]
+    let wrapper = Some(crate::windows_proxy::path()?.to_string_lossy().into_owned());
+    #[cfg(not(windows))]
     let wrapper = resolve_wrapper_path().map(|p| p.to_string_lossy().to_string());
     launch_in_terminal(&host, wrapper.as_deref()).map_err(map_err)
 }
@@ -553,15 +579,21 @@ pub async fn install_update(app: tauri::AppHandle, version: String) -> Result<()
         return Err("Unexpected update download location".into());
     }
     update.timeout = Some(Duration::from_secs(300));
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
-        .map_err(map_err)?;
-    // Windows installers exit and relaunch the app themselves.
     #[cfg(windows)]
-    return Ok(());
+    {
+        let bytes = update.download(|_, _| {}, || {}).await.map_err(map_err)?;
+        let store = ConfigStore::default_store().map_err(map_err)?;
+        crate::update_status::record(store.config_dir(), &version)?;
+        return update.install(bytes).map_err(map_err);
+    }
     #[cfg(not(windows))]
-    app.restart()
+    {
+        update
+            .download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(map_err)?;
+        app.restart()
+    }
 }
 
 #[tauri::command]

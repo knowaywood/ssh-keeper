@@ -123,6 +123,39 @@ fn save_settings_object(path: &Path, map: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
+/// Update only a previously observed binding. Preserve JSONC comments, key
+/// ordering, whitespace and unrelated values, including other copies of the path.
+#[cfg(any(windows, test))]
+pub(crate) fn migrate_binding(path: &Path, expected: &str, next: &Path) -> Result<()> {
+    use std::{collections::HashMap, io::Write};
+    let path = path.canonicalize()?;
+    let raw = fs::read_to_string(&path)?;
+    let clean = strip_jsonc(&raw);
+    let fields: HashMap<String, &serde_json::value::RawValue> = serde_json::from_str(&clean)?;
+    let value = fields
+        .get(REMOTE_SSH_PATH_KEY)
+        .context("VS Code binding removed")?
+        .get();
+    anyhow::ensure!(
+        serde_json::from_str::<String>(value)? == expected,
+        "VS Code binding changed"
+    );
+    let start = value.as_ptr() as usize - clean.as_ptr() as usize;
+    let mut updated = raw.clone();
+    updated.replace_range(start..start + value.len(), &serde_json::to_string(next)?);
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Invalid settings path")?)?;
+    temp.write_all(updated.as_bytes())?;
+    temp.as_file().sync_all()?;
+    anyhow::ensure!(
+        fs::read_to_string(&path)? == raw,
+        "VS Code settings changed during migration"
+    );
+    temp.persist(&path)?;
+    Ok(())
+}
+
+/// Keep byte offsets stable for targeted binding updates.
 /// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC
 /// (commonly found in VS Code `settings.json`).
 fn strip_jsonc(input: &str) -> String {
@@ -156,19 +189,25 @@ fn strip_jsonc(input: &str) -> String {
         }
 
         if c == '/' && i + 1 < len && chars[i + 1] == '/' {
+            out.push_str("  ");
             i += 2;
             while i < len && chars[i] != '\n' {
+                out.push_str(&"    "[..chars[i].len_utf8()]);
                 i += 1;
             }
             continue;
         }
 
         if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            let start = i;
             i += 2;
             while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
                 i += 1;
             }
             i = (i + 2).min(len);
+            for ch in &chars[start..i] {
+                out.push_str(&"    "[..ch.len_utf8()]);
+            }
             continue;
         }
 
@@ -208,6 +247,7 @@ fn strip_jsonc(input: &str) -> String {
                 k += 1;
             }
             if k < out_chars.len() && (out_chars[k] == '}' || out_chars[k] == ']') {
+                final_out.push(' ');
                 j += 1;
                 continue;
             }
