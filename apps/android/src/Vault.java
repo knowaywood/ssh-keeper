@@ -52,8 +52,11 @@ final class Vault {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             if (save) cipher.init(Cipher.ENCRYPT_MODE, key());
             else cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, input, 0, 12));
+            String item = identity.startsWith(SshKeys.PREFIX) && !identity.contains("@") ? "SSH private key"
+                : identity.equals(Backup.MANUAL) ? "desktop SSH config"
+                : identity.startsWith("recovery:") && !identity.contains("@") ? "recovery code" : "SSH password";
             BiometricPrompt prompt = new BiometricPrompt.Builder(activity)
-                .setTitle(save ? "Save SSH password" : "Use saved password")
+                .setTitle((save ? "Save " : "Use saved ") + item)
                 .setAllowedAuthenticators(AUTH).build();
             prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
                 activity.getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
@@ -75,7 +78,7 @@ final class Vault {
                                 done.accept(c.doFinal(input, 12, input.length - 12));
                             }
                         } catch (Exception e) {
-                            failed.accept("Could not access the password. Save it again.");
+                            failed.accept("Could not access the saved credential. Restore it from a backup.");
                         } finally { Arrays.fill(input, (byte) 0); }
                     }
                 });

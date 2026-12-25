@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, num::NonZeroU32};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(test)]
+mod certificate_tests;
 mod keys;
 mod migration;
 use crate::store::map_jump;
@@ -24,8 +26,17 @@ struct Entry {
     paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<keys::Identity>,
+    // Aliases can use different certificates with the same private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     desktop: Option<Extras>,
+}
+
+impl Entry {
+    fn has_files(&self) -> bool {
+        self.identity.is_some() || self.certificate.is_some()
+    }
 }
 
 impl Drop for Entry {
@@ -106,6 +117,7 @@ fn snapshot(store: &ConfigStore, passwords: bool) -> Result<(Vec<Entry>, crate::
             },
             paused: gate.as_ref().is_some_and(|g| g.is_paused()),
             identity: None,
+            certificate: None,
             desktop: None,
         });
     }
@@ -256,6 +268,10 @@ fn validate(host: &HostProfile) -> Result<()> {
             && token(&host.user)
             && host.proxy_jump.as_deref().is_none_or(token)
             && host
+                .certificate_file
+                .as_deref()
+                .is_none_or(crate::ssh_config::valid_certificate_path)
+            && host
                 .identity_file
                 .iter()
                 .chain(&host.remote_path)
@@ -293,7 +309,7 @@ fn decode(encoded: &str, passphrase: &str) -> Result<Vec<Entry>> {
             backup
                 .entries
                 .iter()
-                .all(|entry| entry.identity.is_none() && entry.desktop.is_none()),
+                .all(|entry| !entry.has_files() && entry.desktop.is_none()),
             "Key files require an encrypted backup"
         );
         backup.entries
@@ -365,14 +381,17 @@ fn summarize(
                     });
                 }
                 result.matching.push(alias.clone());
-                if entry.identity.is_some() {
-                    if *missing {
+                if entry.has_files() {
+                    if missing.is_some() {
                         result.repairs.push(alias);
                     } else {
                         result.existing_keys.push(alias);
                     }
                 }
             }
+        }
+        if entry.certificate.is_some() {
+            result.certificates.push(entry.host.alias.clone());
         }
         if entry.identity.is_some() {
             result.keys += 1;
@@ -410,7 +429,7 @@ pub fn import_selected(
 
 enum Action {
     New,
-    Existing(usize, bool),
+    Existing(usize, Option<keys::Repair>),
     Conflict,
 }
 
@@ -443,6 +462,9 @@ fn plan(entries: &[Entry], state: &crate::AppState, home: &std::path::Path) -> R
                     keys::validate(private, public.as_deref())?
                 }
             }
+        }
+        if let Some(cert) = &entry.certificate {
+            keys::validate_certificate(cert)?;
         }
         let alias = entry.host.alias.to_ascii_lowercase();
         ensure!(
@@ -520,10 +542,7 @@ fn plan(entries: &[Entry], state: &crate::AppState, home: &std::path::Path) -> R
             if !local.alias.eq_ignore_ascii_case(&host.alias) {
                 resolved.insert(alias, local.alias.as_str());
             }
-            Action::Existing(
-                idx,
-                entry.identity.is_some() && keys::missing(local.identity_file.as_deref(), home)?,
-            )
+            Action::Existing(idx, keys::repair(local, entry, entries, home)?)
         } else {
             Action::New
         };
@@ -661,20 +680,26 @@ fn apply(
             Action::Existing(idx, missing) => {
                 imported.push(idx);
                 let host = &mut state.hosts[idx];
-                if entry.identity.is_some()
+                if entry.has_files()
                     && !updated.contains(&idx)
-                    && ((missing && !options.skip_repairs)
+                    && ((missing.is_some() && !options.skip_repairs)
                         || options.switch_keys.contains(&entry.host.alias))
                 {
-                    host.identity_file = Some(keys.restore(&entries, i, home)?);
+                    keys.restore(
+                        &entries,
+                        i,
+                        home,
+                        host,
+                        missing == Some(keys::Repair::Certificate),
+                    )?;
                     host.updated_at = chrono::Utc::now();
                     updated.insert(idx);
                 }
             }
             Action::New => {
                 let mut host = entry.host.clone();
-                if entry.identity.is_some() {
-                    host.identity_file = Some(keys.restore(&entries, i, home)?);
+                if entry.has_files() {
+                    keys.restore(&entries, i, home, &mut host, false)?;
                 }
                 imported.push(state.hosts.len());
                 state.hosts.push(host);
@@ -696,7 +721,7 @@ fn apply(
     if added + updated > 0 || renamed > 0 || previous != state.settings {
         store.save(&state)?;
     }
-    let key_count = keys.commit();
+    let (key_count, certificate_count) = keys.commit();
     let mut restored = 0;
     for (key, (password, paused)) in credentials {
         if vault.restore_password(&key, password, paused).context(
@@ -706,6 +731,9 @@ fn apply(
         }
     }
     let mut message = format!("Added {added} hosts, updated keys on {updated} existing hosts, restored {restored} passwords and {key_count} SSH keys. Skipped {conflicts} conflicting hosts.");
+    if certificate_count > 0 {
+        message += &format!(" Restored {certificate_count} SSH certificates.");
+    }
     if renamed > 0 {
         message += &format!(" Renamed {renamed} hosts.");
     }
@@ -724,16 +752,19 @@ fn apply(
         .iter()
         .map(|&idx| &state.hosts[idx])
         .filter(|host| {
-            host.identity_file.as_deref().is_some_and(|raw| {
-                !raw.eq_ignore_ascii_case("none")
-                    && !keys::resolve(raw, home).is_some_and(|path| path.is_file())
-            })
+            host.identity_file
+                .iter()
+                .chain(&host.certificate_file)
+                .any(|raw| {
+                    !raw.eq_ignore_ascii_case("none")
+                        && !keys::resolve(raw, home).is_some_and(|path| path.is_file())
+                })
         })
         .map(|host| host.alias.as_str())
         .collect();
     if !missing.is_empty() {
         message += &format!(
-            " Check missing or unresolved IdentityFile paths for {}.",
+            " Check missing or unresolved IdentityFile or CertificateFile paths for {}.",
             missing.join(", ")
         );
     }
@@ -745,7 +776,7 @@ mod tests {
     use super::*;
     use crate::VaultBackendMode;
 
-    fn setup(dir: &tempfile::TempDir) -> (ConfigStore, PasswordVault) {
+    pub(super) fn setup(dir: &tempfile::TempDir) -> (ConfigStore, PasswordVault) {
         let store = ConfigStore::with_dir(dir.path());
         let mode = VaultBackendMode::EncryptedFile;
         store.update_settings(|s| s.vault_backend = mode).unwrap();
@@ -1327,6 +1358,8 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var("KEEPER_EXCHANGE")?);
         let dir = tempfile::tempdir()?;
         let (store, vault) = setup(&dir);
+        let full = path.join("full.sshk");
+        let code = path.join("recovery");
         let phrase = "迁移口令-测试-123456";
         let key = "bob@example.org:2222";
         if path.join("android.sshk").exists() {
@@ -1342,6 +1375,64 @@ mod tests {
             assert_eq!(host.remote_path.as_deref(), Some("/work"));
             assert_eq!(vault.get_password(key)?.as_deref(), Some("假密码🔑"));
             assert!(AuthGate::paused(&store, key)?);
+            let new_dir = tempfile::tempdir()?;
+            let (new_store, _) = setup(&new_dir);
+            let entries = decode(
+                &std::fs::read_to_string(path.join("mobile-full.sshk"))?,
+                phrase,
+            )?;
+            apply(
+                &new_store,
+                entries,
+                new_dir.path(),
+                &ImportOptions {
+                    defaults: true,
+                    known_hosts: true,
+                    keepalive: true,
+                    preferences: true,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let state = new_store.load()?;
+            assert_eq!(state.hosts.len(), 2);
+            assert_eq!(state.settings.default_keepalive.server_alive_interval, 35);
+            assert_eq!(state.settings.theme, crate::ThemeMode::Light);
+            let first = state.hosts[0].identity_file.as_deref().unwrap();
+            assert_eq!(state.hosts[1].identity_file.as_deref(), Some(first));
+            let restored = keys::resolve(first, new_dir.path()).unwrap();
+            for host in &state.hosts {
+                let name = if host.alias == "relay" {
+                    "relay-cert.pub"
+                } else {
+                    "id_ed25519-cert.pub"
+                };
+                let cert = keys::resolve(host.certificate_file.as_deref().unwrap(), new_dir.path())
+                    .unwrap();
+                ensure!(
+                    std::fs::read(cert)? == std::fs::read(path.join(".ssh").join(name))?,
+                    "Wrong certificate for {}",
+                    host.alias
+                );
+            }
+            let ssh = new_dir.path().join(".ssh");
+            for name in [
+                "id_ed25519",
+                "id_ed25519.pub",
+                "id_ed25519-cert.pub",
+                "id_rsa",
+                "id_rsa.pub",
+                "known_hosts",
+            ] {
+                ensure!(
+                    std::fs::read(ssh.join(name))? == std::fs::read(path.join(".ssh").join(name))?,
+                    "File changed in transit: {name}"
+                );
+            }
+            ensure!(
+                std::fs::read(restored)? == std::fs::read(ssh.join("id_ed25519"))?,
+                "Restored key mismatch"
+            );
         } else {
             for profile in [
                 serde_json::json!({"alias":"relay","user":"alice","hostname":"relay.example.org"}),
@@ -1356,6 +1447,82 @@ mod tests {
                 &*export_verified(&store, |_| Ok(()))?,
             )?;
             std::fs::write(path.join("desktop.sshk"), legacy_fixture(&store, phrase)?)?;
+            let ssh = path.join(".ssh");
+            std::fs::create_dir_all(&ssh)?;
+            for (kind, pass) in [("ed25519", ""), ("rsa", "test-only")] {
+                ensure!(
+                    std::process::Command::new("ssh-keygen")
+                        .args(["-q", "-t", kind, "-N", pass, "-C", "synthetic", "-f"])
+                        .arg(ssh.join(format!("id_{kind}")))
+                        .status()?
+                        .success(),
+                    "Test key generation failed"
+                );
+            }
+            // Same private key, distinct user certificates for gateway and target.
+            ensure!(std::process::Command::new("ssh-keygen")
+                .current_dir(&ssh)
+                .args(["-q", "-t", "ed25519", "-N", "", "-f", "test_ca"])
+                .status()?
+                .success());
+            for principal in ["alice", "bob"] {
+                ensure!(std::process::Command::new("ssh-keygen")
+                    .current_dir(&ssh)
+                    .args([
+                        "-q",
+                        "-s",
+                        "test_ca",
+                        "-I",
+                        principal,
+                        "-n",
+                        principal,
+                        "id_ed25519.pub"
+                    ])
+                    .status()?
+                    .success());
+                if principal == "alice" {
+                    std::fs::rename(ssh.join("id_ed25519-cert.pub"), ssh.join("relay-cert.pub"))?;
+                }
+            }
+            let public = std::fs::read_to_string(ssh.join("id_ed25519.pub"))?;
+            std::fs::write(
+                ssh.join("known_hosts"),
+                format!(
+                    "relay.example.org {}\n",
+                    public
+                        .split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            )?;
+            for mut host in store.load()?.hosts {
+                host.identity_file = Some("~/.ssh/id_ed25519".to_string());
+                if host.alias == "relay" {
+                    host.certificate_file = Some("~/.ssh/relay-cert.pub".to_string());
+                }
+                store.upsert_host(host)?;
+            }
+            store.update_settings(|s| {
+                s.default_keepalive.enabled = true;
+                s.default_keepalive.server_alive_interval = 35;
+                s.theme = crate::ThemeMode::Light;
+            })?;
+            let migration = migration_verified(
+                &store,
+                &path,
+                &ExportOptions {
+                    keys: true,
+                    defaults: true,
+                    known_hosts: true,
+                    keepalive: true,
+                    preferences: true,
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )?;
+            std::fs::write(full, migration.data.as_slice())?;
+            std::fs::write(code, migration.recovery_code.as_bytes())?;
         }
         Ok(())
     }

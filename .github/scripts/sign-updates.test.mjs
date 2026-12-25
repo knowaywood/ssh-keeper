@@ -56,6 +56,13 @@ test("sign all installer formats and preserve v0.1.1 download links", (t) => {
     const comment = Buffer.from(signature, "base64").toString().split("\n")[2];
     assert.ok(comment.endsWith(`\tfile:ssh-keeper-gui-${name}\tversion:0.1.4`));
   }
+  assert.equal(manifest.android, undefined);
+  writeFileSync(join(assets, "ssh-keeper-android.apk"), "abc");
+  sign();
+  assert.deepEqual(JSON.parse(readFileSync(join(assets, "latest.json"), "utf8")).android, {
+    size: 3,
+    digest: "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  });
   env.GITHUB_REF_NAME = "v0.1.5";
   assert.throws(sign, /Tag and desktop versions must match/);
 });

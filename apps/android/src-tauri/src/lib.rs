@@ -9,16 +9,33 @@ type Native<'a> = State<'a, PluginHandle<Wry>>;
 
 #[derive(Deserialize)]
 struct Account {
+    id: String,
     profile: HostProfile,
     saved: bool,
     paused: bool,
+    verified: bool,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Session {
     id: String,
     address: String,
+    preview: Option<String>,
     status: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Recent {
+    account: String,
+    temporary: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Update {
+    installed: String,
+    latest: String,
+    phase: String,
+    progress: u8,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +43,15 @@ struct Snapshot {
     accounts: Vec<Account>,
     defaults: KeepaliveConfig,
     theme: ThemeMode,
+    appearance: u8,
+    font: u8,
+    terminal_type: String,
+    buffer: u16,
+    recent: Vec<Recent>,
+    shortcuts: u8,
+    previews: bool,
+    groups: std::collections::HashMap<String, String>,
+    update: Update,
     sessions: Vec<Session>,
     status: Option<String>,
     ready: bool,
@@ -36,6 +62,15 @@ struct Dashboard {
     hosts: Vec<HostView>,
     defaults: KeepaliveConfig,
     theme: ThemeMode,
+    appearance: u8,
+    font: u8,
+    terminal_type: String,
+    buffer: u16,
+    recent: Vec<Recent>,
+    shortcuts: u8,
+    previews: bool,
+    groups: std::collections::HashMap<String, String>,
+    update: Update,
     sessions: Vec<Session>,
     status: Option<String>,
     ready: bool,
@@ -52,14 +87,29 @@ async fn get_dashboard(native: Native<'_>) -> Result<Dashboard, String> {
         .accounts
         .into_iter()
         .map(|account| {
-            let status = CredentialStatus::from_saved(account.saved, || Some(account.paused));
-            HostView::new(account.profile, status, &defaults)
+            let status = if account.saved && account.verified && !account.paused {
+                CredentialStatus::Verified
+            } else {
+                CredentialStatus::from_saved(account.saved, || Some(account.paused))
+            };
+            let mut view = HostView::new(account.profile, status, &defaults);
+            view.credential_key = account.id;
+            view
         })
         .collect();
     Ok(Dashboard {
         hosts,
         defaults,
         theme: snapshot.theme,
+        appearance: snapshot.appearance,
+        font: snapshot.font,
+        terminal_type: snapshot.terminal_type,
+        buffer: snapshot.buffer,
+        recent: snapshot.recent,
+        shortcuts: snapshot.shortcuts,
+        previews: snapshot.previews,
+        groups: snapshot.groups,
+        update: snapshot.update,
         sessions: snapshot.sessions,
         status: snapshot.status,
         ready: snapshot.ready,

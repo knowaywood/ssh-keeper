@@ -4,8 +4,8 @@ import { api, isTauriRuntime, type BackupPreview, type TransferResult } from "..
 
 const categories = [
   ["passwords", "Saved passwords"],
-  ["keys", "Private and public keys linked to hosts"],
-  ["defaults", "Default SSH keys, including unused keys"],
+  ["keys", "Linked SSH keys and user certificates"],
+  ["defaults", "Default SSH keys and certificates, including unused keys"],
   ["known_hosts", "Trusted hosts (known_hosts)"],
   ["manual", "Manual SSH config and supported Include files"],
   ["keepalive", "Global keepalive"],
@@ -204,7 +204,7 @@ export function BackupDialog({ canImport, onClose, refresh }: Props) {
                     ) : (
                       <>
                         <ExportRow icon={Server} title="SSH hosts" items={["Host profiles", included.includes("passwords") && "saved passwords"]} />
-                        <ExportRow icon={KeyRound} title="Private and public keys" items={[
+                        <ExportRow icon={KeyRound} title="SSH keys and certificates" items={[
                           included.includes("keys") && "Linked keys",
                           included.includes("defaults") && "Default keys, including unused ones",
                         ]} />
@@ -322,6 +322,7 @@ function ImportReview({ plan, busy }: { plan: BackupPreview; busy: boolean }) {
       <div role="status">
         <strong>{newHosts.length} new · {matching.length} existing · {plan.conflicts.length} skipped</strong>
         <p className="muted">{plan.keys} hosts have bundled keys. {plan.kept_passwords} existing passwords will be kept.</p>
+        {!!plan.certificates.length && <p className="muted">Includes SSH certificates for {plan.certificates.join(", ")}.</p>}
       </div>
       {!!plan.duplicates.length && (
         <fieldset className="backup-options" disabled={busy}>
@@ -351,10 +352,10 @@ function ImportReview({ plan, busy }: { plan: BackupPreview; busy: boolean }) {
       </div>}
       <fieldset className="backup-options" disabled={busy}>
         {plan.passwords > 0 && <label><input type="checkbox" name="passwords" defaultChecked />Restore {plan.passwords} missing passwords</label>}
-        {!!repairs.length && <label><input type="checkbox" name="repairs" defaultChecked />Repair missing keys for {repairs.join(", ")}</label>}
+        {!!repairs.length && <label><input type="checkbox" name="repairs" defaultChecked />Repair missing keys or certificates for {repairs.join(", ")}</label>}
         {!!existingKeys.length && <details>
           <summary>Keep existing key paths or switch to restored copies</summary>
-          {existingKeys.map(alias => <label key={alias}><input type="checkbox" name="switch_keys" value={alias} />Switch {alias} to the backup key</label>)}
+          {existingKeys.map(alias => <label key={alias}><input type="checkbox" name="switch_keys" value={alias} />Switch {alias} to the backup key or certificate</label>)}
         </details>}
         {!!plan.defaults.length && <label><input type="checkbox" name="defaults" defaultChecked />Install default keys in ~/.ssh ({plan.defaults.join(", ")})</label>}
         {!!plan.kept_defaults.length && <div>Keeping local key files for {plan.kept_defaults.join(", ")}</div>}

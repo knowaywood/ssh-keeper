@@ -31,6 +31,7 @@ export const HostModal: React.FC<HostModalProps> = ({
   const [remotePath, setRemotePath] = useState(initial?.profile.remote_path ?? "");
   const [proxyJump, setProxyJump] = useState(initial?.profile.proxy_jump ?? "");
   const [identityFile, setIdentityFile] = useState(initial?.profile.identity_file ?? "");
+  const [certificateFile, setCertificateFile] = useState(initial?.profile.certificate_file ?? "");
   const [notes, setNotes] = useState(initial?.profile.notes ?? "");
 
   const [customKeepalive, setCustomKeepalive] = useState(
@@ -72,6 +73,7 @@ export const HostModal: React.FC<HostModalProps> = ({
         password: password.length > 0 ? password : null,
         clear_password: clearPassword,
         identity_file: identityFile.trim() || null,
+        certificate_file: certificateFile.trim() || null,
         proxy_jump: proxyJump.trim() || null,
         remote_path: remotePath.trim() || null,
         notes: notes.trim() || null,
@@ -220,6 +222,15 @@ export const HostModal: React.FC<HostModalProps> = ({
                 placeholder="e.g. ~/.ssh/id_ed25519"
                 value={identityFile}
                 onChange={(e) => setIdentityFile(e.target.value)}
+              />
+            </label>
+
+            <label className="field">
+              <span>CertificateFile (optional)</span>
+              <input
+                placeholder="e.g. ~/.ssh/id_ed25519-cert.pub"
+                value={certificateFile}
+                onChange={(e) => setCertificateFile(e.target.value)}
               />
             </label>
 

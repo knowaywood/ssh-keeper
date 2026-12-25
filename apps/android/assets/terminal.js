@@ -1,6 +1,14 @@
+const options = new URLSearchParams(location.search);
+document.documentElement.dataset.theme = options.get("theme") === "light" ? "light" : "dark";
+const styles = getComputedStyle(document.documentElement);
+const color = name => styles.getPropertyValue(name).trim();
 const term = new Terminal({
-  cursorBlink: true, fontSize: Number(new URLSearchParams(location.search).get("size")) || 13, scrollback: 2000, allowProposedApi: false,
-  theme: {background: '#0b1220', foreground: '#e2e8f0', cursor: '#5eead4'}
+  cursorBlink: true, fontSize: Number(options.get("size")) || 13, scrollback: Number(options.get("buffer")) || 2000, allowProposedApi: false,
+  theme: {
+    background: color('--bg'), foreground: color('--text'), cursor: color('--primary'),
+    cursorAccent: color('--bg'), selectionBackground: color('--nav-active-bg')
+  },
+  minimumContrastRatio: 4.5
 });
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);

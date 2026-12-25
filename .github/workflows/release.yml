@@ -18,7 +18,7 @@ jobs:
           - platform: windows-latest
             label: windows-x64
             triple: x86_64-pc-windows-msvc
-          - platform: macos-latest
+          - platform: macos-15-intel
             label: macos-arm64
             triple: aarch64-apple-darwin
           - platform: ubuntu-22.04
@@ -40,6 +40,8 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
 
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
@@ -48,7 +50,12 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Build ssh-keeper CLI & bundled SSH proxy
+        if: runner.os != 'macOS'
         run: cargo build --release
+
+      - name: Cross-compile Apple Silicon CLI and SSH proxy
+        if: runner.os == 'macOS'
+        run: cargo build --release --target ${{ matrix.triple }}
 
       - name: Stage SSH proxy for embedding on Windows or bundling as a sidecar
         shell: bash
@@ -57,6 +64,8 @@ jobs:
           TRIPLE="${{ matrix.triple }}"
           if [ "${{ matrix.platform }}" = "windows-latest" ]; then
             cp target/release/ssh-keeper-wrap.exe "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}.exe"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            cp "target/$TRIPLE/release/ssh-keeper-wrap" "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
           else
             cp target/release/ssh-keeper-wrap "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
             chmod +x "apps/desktop/src-tauri/binaries/ssh-keeper-proxy-${TRIPLE}"
@@ -82,6 +91,8 @@ jobs:
         run: |
           if [ "${{ matrix.label }}" = "linux-arm64" ]; then
             npm run tauri build -- --bundles deb
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            npm run tauri build -- --target ${{ matrix.triple }}
           else
             npm run tauri build
           fi
@@ -113,12 +124,17 @@ jobs:
             MSI_FILE=$(find apps/desktop/src-tauri/target/release/bundle/msi -type f -name "*.msi" | head -n 1)
             [ -n "$EXE_FILE" ] && cp "$EXE_FILE" "release-assets/ssh-keeper-gui-${LABEL}-setup.exe"
             [ -n "$MSI_FILE" ] && cp "$MSI_FILE" "release-assets/ssh-keeper-gui-${LABEL}.msi"
-          elif [ "${{ matrix.platform }}" = "macos-latest" ]; then
-            cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            TRIPLE="${{ matrix.triple }}"
+            BUNDLE="apps/desktop/src-tauri/target/$TRIPLE/release/bundle"
+            cp "target/$TRIPLE/release/ssh-keeper" "release-assets/ssh-keeper-cli-${LABEL}"
+            for binary in "$BUNDLE/macos/SSH Keeper.app/Contents/MacOS/"* "release-assets/ssh-keeper-cli-${LABEL}"; do
+              lipo "$binary" -verify_arch arm64
+            done
             COPYFILE_DISABLE=1 tar -czf "release-assets/ssh-keeper-gui-${LABEL}.app.tar.gz" \
-              -C apps/desktop/src-tauri/target/release/bundle/macos "SSH Keeper.app"
-            DMG_FILE=$(find apps/desktop/src-tauri/target/release/bundle/dmg -type f -name "*.dmg" | head -n 1)
-            [ -n "$DMG_FILE" ] && cp "$DMG_FILE" "release-assets/ssh-keeper-gui-${LABEL}.dmg"
+              -C "$BUNDLE/macos" "SSH Keeper.app"
+            cp "$BUNDLE"/dmg/*.dmg "release-assets/ssh-keeper-gui-${LABEL}.dmg"
+            hdiutil verify "release-assets/ssh-keeper-gui-${LABEL}.dmg"
           else
             cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
             # linuxdeploy also leaves its own *.AppImage tools in this directory.

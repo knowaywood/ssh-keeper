@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, unlinkSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync, unlinkSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const desktop = "apps/desktop";
@@ -57,4 +58,13 @@ const manifest = {
   },
   platforms,
 };
+const apk = join("all-assets", "ssh-keeper-android.apk");
+if (existsSync(apk)) {
+  const bytes = readFileSync(apk);
+  if (!bytes.length) throw new Error("Empty Android package");
+  manifest.android = {
+    size: bytes.length,
+    digest: "sha256:" + createHash("sha256").update(bytes).digest("hex"),
+  };
+}
 writeFileSync("all-assets/latest.json", JSON.stringify(manifest, null, 2) + "\n");

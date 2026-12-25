@@ -27,6 +27,7 @@ export interface HostProfile {
   port: number;
   user: string;
   identity_file?: string | null;
+  certificate_file?: string | null;
   proxy_jump?: string | null;
   remote_path?: string | null;
   notes?: string | null;
@@ -77,6 +78,7 @@ export interface SaveHostRequest {
   password?: string | null;
   clear_password: boolean;
   identity_file?: string | null;
+  certificate_file?: string | null;
   proxy_jump?: string | null;
   remote_path?: string | null;
   notes?: string | null;
@@ -91,10 +93,24 @@ export interface ConnectionTestResult {
 }
 
 export interface MobileDashboard {
+  appearance: number;
+  terminal_type: string;
+  buffer: number;
+  recent: { account: string; temporary: boolean }[];
+  shortcuts: number;
+  previews: boolean;
+  groups: Record<string, string>;
+  font: number;
+  update: {
+    installed: string;
+    latest: string;
+    phase: "idle" | "checking" | "available" | "current" | "downloading" | "ready" | "download_failed" | "check_failed" | "preview";
+    progress: number;
+  };
   hosts: HostView[];
   defaults: KeepaliveConfig;
   theme: "light" | "dark";
-  sessions: { id: string; address: string; status: string }[];
+  sessions: { id: string; address: string; status: string; preview?: string | null }[];
   status: string | null;
   ready: boolean;
 }

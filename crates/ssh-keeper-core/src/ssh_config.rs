@@ -45,13 +45,16 @@ pub fn render_managed_block(hosts: &[HostProfile], defaults: &KeepaliveConfig) -
         lines.push(format!("    HostName {}", host.hostname));
         lines.push(format!("    User {}", host.user));
         lines.push(format!("    Port {}", host.port));
-        if let Some(ref key) = host.identity_file {
-            if !key.trim().is_empty() {
+        for (directive, path) in [
+            ("IdentityFile", &host.identity_file),
+            ("CertificateFile", &host.certificate_file),
+        ] {
+            if let Some(key) = path.as_deref().filter(|p| !p.trim().is_empty()) {
                 let key = unquote(key.trim());
                 if key.contains(char::is_whitespace) || key.contains('#') {
-                    lines.push(format!(r#"    IdentityFile "{key}""#));
+                    lines.push(format!(r#"    {directive} "{key}""#));
                 } else {
-                    lines.push(format!("    IdentityFile {key}"));
+                    lines.push(format!("    {directive} {key}"));
                 }
             }
         }
@@ -89,6 +92,15 @@ pub fn sync_ssh_config(
     hosts: &[HostProfile],
     defaults: &KeepaliveConfig,
 ) -> Result<()> {
+    for host in hosts {
+        if let Some(path) = &host.certificate_file {
+            anyhow::ensure!(
+                valid_certificate_path(path),
+                "Invalid CertificateFile for {}",
+                host.alias
+            );
+        }
+    }
     if let Some(parent) = config_path.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent)?;
@@ -189,6 +201,11 @@ fn replace_or_append_block(existing: &str, new_block: &str) -> String {
     }
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn valid_certificate_path(path: &str) -> bool {
+    !path.trim().is_empty() && !path.contains('"') && !path.chars().any(char::is_control)
+}
+
 /// Parse existing host entries from an `~/.ssh/config` file for import.
 /// Ignores wildcard patterns like `Host *` or `Host *.example.com`.
 pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
@@ -198,22 +215,34 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
     let mut user: Option<String> = None;
     let mut port: u16 = 22;
     let mut identity_file: Option<String> = None;
+    let mut certificate_file: Option<String> = None;
     let mut proxy_jump: Option<String> = None;
     let mut alive_interval: Option<u32> = None;
     let mut alive_count: Option<u32> = None;
     let mut tcp_keep_alive: Option<bool> = None;
 
-    let flush = |aliases: &mut Vec<String>,
-                 hostname: &mut Option<String>,
-                 user: &mut Option<String>,
-                 port: &mut u16,
-                 identity_file: &mut Option<String>,
-                 proxy_jump: &mut Option<String>,
-                 alive_interval: &mut Option<u32>,
-                 alive_count: &mut Option<u32>,
-                 tcp_keep_alive: &mut Option<bool>,
-                 out: &mut Vec<HostProfile>| {
+    let mut supplemental = Vec::new();
+    let mut flush = |aliases: &mut Vec<String>,
+                     hostname: &mut Option<String>,
+                     user: &mut Option<String>,
+                     port: &mut u16,
+                     identity_file: &mut Option<String>,
+                     certificate_file: &mut Option<String>,
+                     proxy_jump: &mut Option<String>,
+                     alive_interval: &mut Option<u32>,
+                     alive_count: &mut Option<u32>,
+                     tcp_keep_alive: &mut Option<bool>,
+                     out: &mut Vec<HostProfile>| {
         if !aliases.is_empty() {
+            // Keep separate CertificateFile-only sections until we know which
+            // aliases already have a connection profile, in either file order.
+            let cert_only = certificate_file.is_some()
+                && hostname.is_none()
+                && user.is_none()
+                && *port == 22
+                && identity_file.is_none()
+                && proxy_jump.is_none();
+            let profiles = if cert_only { &mut supplemental } else { out };
             let now = Utc::now();
             for alias in aliases.drain(..) {
                 if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
@@ -235,12 +264,13 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
                 } else {
                     None
                 };
-                out.push(HostProfile {
+                profiles.push(HostProfile {
                     alias,
                     hostname: hn,
                     port: *port,
                     user: usr,
                     identity_file: identity_file.clone(),
+                    certificate_file: certificate_file.clone(),
                     proxy_jump: proxy_jump.clone(),
                     remote_path: None,
                     notes: None,
@@ -254,6 +284,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
         *user = None;
         *port = 22;
         *identity_file = None;
+        *certificate_file = None;
         *proxy_jump = None;
         *alive_interval = None;
         *alive_count = None;
@@ -277,6 +308,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
                     &mut user,
                     &mut port,
                     &mut identity_file,
+                    &mut certificate_file,
                     &mut proxy_jump,
                     &mut alive_interval,
                     &mut alive_count,
@@ -300,6 +332,9 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
                 }
             }
             "identityfile" => identity_file = Some(val.to_string()),
+            "certificatefile" if certificate_file.is_none() => {
+                certificate_file = Some(val.to_string())
+            }
             "proxyjump" => proxy_jump = Some(val.to_string()),
             "serveraliveinterval" => alive_interval = val.parse().ok(),
             "serveralivecountmax" => alive_count = val.parse().ok(),
@@ -316,6 +351,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
         &mut user,
         &mut port,
         &mut identity_file,
+        &mut certificate_file,
         &mut proxy_jump,
         &mut alive_interval,
         &mut alive_count,
@@ -323,6 +359,23 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<HostProfile> {
         &mut results,
     );
 
+    if !supplemental.is_empty() {
+        let mut indices = std::collections::HashMap::new();
+        for (i, host) in results.iter().enumerate() {
+            indices.entry(host.alias.to_ascii_lowercase()).or_insert(i);
+        }
+        for host in supplemental {
+            let name = host.alias.to_ascii_lowercase();
+            if let Some(&i) = indices.get(&name) {
+                if results[i].certificate_file.is_none() {
+                    results[i].certificate_file = host.certificate_file;
+                }
+            } else {
+                indices.insert(name, results.len());
+                results.push(host);
+            }
+        }
+    }
     results
 }
 
@@ -395,6 +448,7 @@ mod tests {
             port: 2222,
             user: "gilgamesh".into(),
             identity_file: None,
+            certificate_file: None,
             proxy_jump: None,
             remote_path: None,
             notes: None,

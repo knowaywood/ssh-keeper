@@ -190,6 +190,7 @@ impl Recorder {
                 user,
                 port,
                 identity_file: None,
+                certificate_file: None,
                 proxy_jump: None,
                 remote_path: None,
                 notes: None,

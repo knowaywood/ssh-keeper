@@ -40,7 +40,7 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.15/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.16/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
@@ -49,7 +49,7 @@ On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install .
 
 Plain JSON transfers require SSH Keeper 0.1.8 or later on both devices. Version 0.1.7 only supports encrypted backups. If you used SSH Keeper Preview, export your data from that app and import it into SSH Keeper before removing the preview.
 
-On Android use **Backup → Export** or **Backup → Import** on the English dashboard. The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop, open **Backup & Restore** from **SSH Hosts** or **Keepalive & Security**.
+On Android use **Settings → Backup & Restore → Export Backup** or **Settings → Backup & Restore → Import Backup**. Keep the recovery code separately. Open **Settings → About** for [Android updates](apps/android/README.md#android-updates). The [Android guide](apps/android/README.md#encrypted-backup) explains device verification, account matching and supported jump hosts. On desktop, open **Backup & Restore** from **SSH Hosts** or **Keepalive & Security**.
 
 ### Desktop backup and system account verification
 
@@ -65,9 +65,13 @@ On the destination desktop, choose **Import Backup** and select a trusted file. 
 
 If a backup uses a different alias for an existing desktop connection, **Preview Import** compares hostname, username, port and jump route. **Keep local alias** is the default. **Use backup alias** renames the local profile and updates managed jump references. **Keep both** adds the backup profile separately. The two aliases share the saved password for that account. Different ports, users or jump routes remain separate. A first restore into an empty list preserves all distinct aliases in the backup.
 
-**SSH keys** are included by default. Explicit `IdentityFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
+**SSH keys** are included by default. Explicit `IdentityFile` and `CertificateFile` paths must be absolute or start with `~/`. The default key option checks `~/.ssh` for `id_ed25519`, `id_ecdsa`, their `_sk` variants, `id_rsa`, `id_dsa` and `id_xmss`, including unused keys. Adjacent `.pub` and `-cert.pub` files are included when present. Each file is limited to 256 KiB. A missing or unreadable referenced private key or explicit certificate stops the selected export. The key's original passphrase remains separate. Hardware tokens, agent-only identities and tunnel processes do not transfer.
 
-New hosts and matching accounts missing their key receive restored copies under a fresh `~/.ssh/ssh-keeper-*` directory. On Unix the directory has mode 0700 and keys have mode 0600. Select a matching host to switch to a separate restored key without overwriting its original. Default key installation skips a pair if either local file exists. Conflicting aliases and dependent jump routes are skipped. Existing passwords are preserved. Use updated desktop apps at both ends. Android and older clients ignore the extra desktop data.
+**SSH user certificates** travel with linked keys in encrypted desktop backups. The host editor accepts one `CertificateFile` per alias. An explicit path takes precedence over the adjacent `-cert.pub`. For older profiles the exporter also checks matching named `Host` sections in `~/.ssh/config`. If you use wildcards, `Match`, or `Include` to select a custom certificate, enter its path in the host editor before exporting. For a jump connection, set it on the gateway alias.
+
+On restore, SSH Keeper writes the local `CertificateFile` path into the managed block and preserves manual settings. Older backups cannot supply a missing certificate. Export a fresh backup on the working computer with linked keys enabled, then choose **Import & Sync** on the destination. If an earlier restore left the same private key without a certificate, the repair option attaches the certificate without replacing the key. To switch an existing identity or certificate, select the host in the import review.
+
+New hosts and matching accounts missing their key receive restored copies under a fresh `~/.ssh/ssh-keeper-*` directory. On Unix the directory has mode 0700 and keys have mode 0600. Select a matching host to switch to a separate restored key without overwriting its original. Default key installation skips a set if its private key, public key or certificate already exists locally. Conflicting aliases and dependent jump routes are skipped. Existing passwords are preserved. Use updated desktop apps at both ends. The updated [Android client](apps/android/README.md#move-desktop-hosts-to-android) can restore encrypted private keys, [SSH user certificates](apps/android/README.md#ssh-user-certificates), multi-hop routes, matching server keys, keepalive and appearance. It also supports separate aliases for one account, interactive authentication, single-session agent forwarding and [port forwarding](apps/android/README.md#port-forwarding). Older versions may skip these fields.
 
 **Trusted hosts** can be restored to an empty `known_hosts` file. When merging with existing entries, the importer preserves local records, saves a copy before changes and skips conflicting or unverifiable records. Hashed names, wildcards and special markers can prevent automatic merging. Only import trust records from a verified source.
 

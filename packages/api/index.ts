@@ -8,6 +8,12 @@ export const getDashboard = <T extends DashboardSnapshot | MobileDashboard>() =>
 export const testHostConnection = (alias: string) =>
   invoke<ConnectionTestResult>("test_host_connection", { alias });
 
-type MobileAction = "settings" | "keepalive" | "backup" | "config" | "add" | "edit" | "connect" | "key" | "reveal" | "session";
+type MobileAction =
+  | "quick" | "clear_recent" | "buffer" | "term"
+  | "shortcuts" | "previews" | "confirm_delete"
+  | "appearance" | "font" | "keepalive"
+  | "agent" | "interactive" | "manage_keys" | "password" | "backup_import" | "backup_export" | "config_folder" | "config_archive" | "config_import" | "config_export"
+  | "check_update" | "download_update" | "cancel_update" | "install_update"
+  | "add" | "edit" | "connect" | "key" | "reveal" | "session";
 export const mobileAction = (action: MobileAction, id = "") =>
   invoke<void>("mobile_action", { action, id });

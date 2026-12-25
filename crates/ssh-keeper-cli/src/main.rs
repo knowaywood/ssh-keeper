@@ -91,6 +91,9 @@ enum HostCommands {
         /// Optional private key path
         #[arg(long)]
         identity_file: Option<String>,
+        /// Optional OpenSSH user certificate path
+        #[arg(long)]
+        certificate_file: Option<String>,
         /// Optional ProxyJump host
         #[arg(long)]
         proxy_jump: Option<String>,
@@ -238,6 +241,7 @@ fn handle_host(store: &ConfigStore, action: HostCommands) -> Result<()> {
             password,
             no_password,
             identity_file,
+            certificate_file,
             proxy_jump,
             remote_path,
             interval,
@@ -262,6 +266,7 @@ fn handle_host(store: &ConfigStore, action: HostCommands) -> Result<()> {
                 port,
                 user,
                 identity_file,
+                certificate_file,
                 proxy_jump,
                 remote_path,
                 notes: None,

@@ -1,5 +1,7 @@
 use super::{Entry, LIMIT};
+use crate::HostProfile;
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -64,6 +66,34 @@ pub(super) fn validate(private: &str, public: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+// Check the OpenSSH text and wire format before installing a file. OpenSSH
+// remains responsible for matching the key and checking the CA and validity.
+pub(super) fn validate_certificate(text: &str) -> Result<()> {
+    ensure!(
+        text.len() <= MAX_KEY && text.lines().count() == 1,
+        "Expected one SSH certificate up to 256 KiB"
+    );
+    let mut fields = text.split_whitespace();
+    let kind = fields.next().context("Missing SSH certificate type")?;
+    ensure!(
+        kind.ends_with("-cert-v01@openssh.com")
+            && ["ssh-", "ecdsa-", "sk-"]
+                .iter()
+                .any(|s| kind.starts_with(s)),
+        "Expected an OpenSSH certificate"
+    );
+    let body = STANDARD
+        .decode(fields.next().context("Missing SSH certificate data")?)
+        .context("Invalid SSH certificate encoding")?;
+    ensure!(
+        body.starts_with(&(kind.len() as u32).to_be_bytes())
+            && body[4..].starts_with(kind.as_bytes())
+            && body.len() > 4 + kind.len(),
+        "Invalid SSH certificate header"
+    );
+    Ok(())
+}
+
 fn read(path: &Path) -> Result<String> {
     ensure!(path.metadata()?.is_file(), "Expected a regular file");
     let mut text = Zeroizing::new(String::new());
@@ -83,12 +113,61 @@ pub(super) fn resolve(raw: &str, home: &Path) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-pub(super) fn missing(raw: Option<&str>, home: &Path) -> Result<bool> {
+fn missing(raw: Option<&str>, home: &Path) -> Result<bool> {
     let Some(raw) = raw else { return Ok(true) };
     let Some(path) = resolve(raw, home) else {
         return Ok(false);
     };
     Ok(!path.try_exists()? && !path.is_symlink())
+}
+
+fn adjacent_certificate(key: &Path) -> PathBuf {
+    let mut name = key.as_os_str().to_owned();
+    name.push("-cert.pub");
+    name.into()
+}
+
+#[derive(PartialEq)]
+pub(super) enum Repair {
+    Key,
+    Certificate,
+}
+
+pub(super) fn repair(
+    local: &HostProfile,
+    entry: &Entry,
+    entries: &[Entry],
+    home: &Path,
+) -> Result<Option<Repair>> {
+    if entry.identity.is_some() && missing(local.identity_file.as_deref(), home)? {
+        return Ok(Some(Repair::Key));
+    }
+    let Some(incoming) = &entry.certificate else {
+        return Ok(None);
+    };
+    if !missing(local.certificate_file.as_deref(), home)? {
+        return Ok(None);
+    }
+    // Older restores installed just the private key. Only attach a certificate
+    // automatically if the local key is identical and no other cert is in use.
+    let Some(path) = local
+        .identity_file
+        .as_deref()
+        .and_then(|s| resolve(s, home))
+    else {
+        return Ok(None);
+    };
+    let cert = adjacent_certificate(&path);
+    if cert.is_symlink() || (cert.try_exists()? && read(&cert).as_ref().ok() != Some(incoming)) {
+        return Ok(None);
+    }
+    let key = match &entry.identity {
+        Some(Identity::Shared(i)) => entries[*i].identity.as_ref(),
+        other => other.as_ref(),
+    };
+    let same = matches!(key, Some(Identity::Files { private, .. })
+        if read(&path).map(Zeroizing::new).is_ok_and(|local| *local == *private));
+    Ok(same.then_some(Repair::Certificate))
 }
 
 #[derive(Default)]
@@ -99,6 +178,35 @@ pub(super) struct Collector {
 }
 
 impl Collector {
+    pub fn certificate(
+        &mut self,
+        key: Option<&Path>,
+        explicit: Option<&str>,
+        home: &Path,
+    ) -> Result<Option<String>> {
+        let path = match explicit {
+            Some(s) if s.eq_ignore_ascii_case("none") => return Ok(None),
+            Some(s) => resolve(s, home).context("Use an absolute or ~/ CertificateFile path")?,
+            None => {
+                let Some(key) = key else { return Ok(None) };
+                let path = adjacent_certificate(key);
+                if !path.try_exists()? {
+                    return Ok(None);
+                }
+                path
+            }
+        };
+        let text = Zeroizing::new(
+            read(&path)
+                .with_context(|| format!("Cannot read CertificateFile {}", path.display()))?,
+        );
+        validate_certificate(&text)
+            .with_context(|| format!("Invalid CertificateFile {}", path.display()))?;
+        self.size += text.len();
+        ensure!(self.size <= LIMIT, "Backup exceeds 16 MiB");
+        Ok(Some(text.to_string()))
+    }
+
     pub fn load(&mut self, path: &Path, index: Option<usize>) -> Result<Identity> {
         let canonical = path
             .canonicalize()
@@ -131,17 +239,43 @@ impl Collector {
     }
 
     pub fn collect(&mut self, entries: &mut [Entry], home: &Path) -> Result<()> {
-        for (i, entry) in entries.iter_mut().enumerate() {
-            let Some(raw) = &entry.host.identity_file else {
-                continue;
-            };
-            if raw.trim().eq_ignore_ascii_case("none") {
-                continue;
+        // Profiles saved before certificate support may have a separate manual
+        // Host section, even if manual-file export is disabled.
+        let config = home.join(".ssh/config");
+        let mut certificates = HashMap::new();
+        if entries
+            .iter()
+            .any(|entry| entry.host.certificate_file.is_none())
+        {
+            let text = super::migration::read(&config)
+                .context("Cannot read SSH config for CertificateFile paths")?;
+            for host in crate::ssh_config::parse_ssh_config_hosts(&text) {
+                if let Some(cert) = host.certificate_file {
+                    certificates.insert(host.alias.to_ascii_lowercase(), cert);
+                }
             }
-            let path = resolve(raw, home).with_context(|| {
-                format!("Use an absolute or ~/ key path for {}", entry.host.alias)
-            })?;
-            entry.identity = Some(self.load(&path, Some(i))?);
+        }
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let host = &mut entry.host;
+            if host.certificate_file.is_none() {
+                host.certificate_file = certificates.remove(&host.alias.to_ascii_lowercase());
+            }
+            let path = host
+                .identity_file
+                .as_deref()
+                .filter(|s| !s.trim().eq_ignore_ascii_case("none"))
+                .map(|raw| {
+                    resolve(raw, home).with_context(|| {
+                        format!("Use an absolute or ~/ key path for {}", host.alias)
+                    })
+                })
+                .transpose()?;
+            if let Some(key) = &path {
+                entry.identity = Some(self.load(key, Some(i))?);
+            }
+            entry.certificate = self
+                .certificate(path.as_deref(), host.certificate_file.as_deref(), home)
+                .with_context(|| format!("Cannot export certificate for {}", host.alias))?;
         }
         Ok(())
     }
@@ -216,10 +350,39 @@ pub(super) fn write(path: &Path, contents: &str) -> Result<()> {
 pub(super) struct Restore {
     dir: Option<tempfile::TempDir>,
     paths: HashMap<usize, String>,
+    certificates: usize,
 }
 
 impl Restore {
-    pub(super) fn restore(&mut self, entries: &[Entry], i: usize, home: &Path) -> Result<String> {
+    pub(super) fn restore(
+        &mut self,
+        entries: &[Entry],
+        i: usize,
+        home: &Path,
+        host: &mut HostProfile,
+        certificate_only: bool,
+    ) -> Result<()> {
+        if self.dir.is_none() {
+            self.dir = Some(private_dir(home)?);
+        }
+        if !certificate_only && entries[i].identity.is_some() {
+            host.identity_file = Some(self.restore_key(entries, i)?);
+            host.certificate_file = entries[i].host.certificate_file.clone();
+        }
+        if let Some(cert) = &entries[i].certificate {
+            let dir = self.dir.as_ref().unwrap().path();
+            let name = format!("id_{i}-cert.pub");
+            write(&dir.join(&name), cert)?;
+            self.certificates += 1;
+            host.certificate_file = Some(format!(
+                "~/.ssh/{}/{name}",
+                dir.file_name().unwrap().to_string_lossy()
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore_key(&mut self, entries: &[Entry], i: usize) -> Result<String> {
         let index = match &entries[i].identity {
             Some(Identity::Shared(index)) if *index < i => *index,
             Some(Identity::Files { .. }) => i,
@@ -232,9 +395,6 @@ impl Restore {
             anyhow::bail!("Missing shared SSH key");
         };
         validate(private, public.as_deref())?;
-        if self.dir.is_none() {
-            self.dir = Some(private_dir(home)?);
-        }
         let dir = self.dir.as_ref().unwrap().path();
         // Never use a destination filename supplied by an archive.
         let name = format!("id_{index}");
@@ -250,10 +410,10 @@ impl Restore {
         Ok(path)
     }
 
-    pub(super) fn commit(self) -> usize {
+    pub(super) fn commit(self) -> (usize, usize) {
         if let Some(dir) = self.dir {
             let _ = dir.keep();
         }
-        self.paths.len()
+        (self.paths.len(), self.certificates)
     }
 }

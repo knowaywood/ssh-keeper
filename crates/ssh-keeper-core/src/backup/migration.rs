@@ -50,6 +50,8 @@ pub struct ImportOptions {
 #[serde(default)]
 pub(super) struct Extras {
     pub defaults: BTreeMap<String, keys::Identity>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_certificates: BTreeMap<String, String>,
     pub known_hosts: Option<String>,
     pub keepalive: Option<KeepaliveConfig>,
     pub preferences: Option<Preferences>,
@@ -64,7 +66,7 @@ pub(super) struct Preferences {
     pub auto_accept_host_key: bool,
 }
 
-fn read(path: &Path) -> Result<String> {
+pub(super) fn read(path: &Path) -> Result<String> {
     if !path.try_exists()? {
         return Ok(String::new());
     }
@@ -211,6 +213,9 @@ impl Extras {
                 let path = ssh.join(name);
                 if path.try_exists()? {
                     extra.defaults.insert(name.into(), keys.load(&path, None)?);
+                    if let Some(cert) = keys.certificate(Some(&path), None, home)? {
+                        extra.default_certificates.insert(name.into(), cert);
+                    }
                 }
             }
         }
@@ -256,7 +261,11 @@ impl Extras {
 
 pub(super) fn default_available(ssh: &Path, name: &str) -> Result<bool> {
     ensure!(DEFAULTS.contains(&name), "Invalid default key name");
-    for path in [ssh.join(name), ssh.join(format!("{name}.pub"))] {
+    for path in [
+        ssh.join(name),
+        ssh.join(format!("{name}.pub")),
+        ssh.join(format!("{name}-cert.pub")),
+    ] {
         if path.is_symlink() || path.try_exists()? {
             return Ok(false);
         }
@@ -375,6 +384,7 @@ pub struct Preview {
     pub passwords: usize,
     pub kept_passwords: usize,
     pub keys: usize,
+    pub certificates: Vec<String>,
     pub defaults: Vec<String>,
     pub kept_defaults: Vec<String>,
     pub known_add: usize,
@@ -388,6 +398,13 @@ pub struct Preview {
 impl Preview {
     pub(super) fn extras(&mut self, extras: &Extras, home: &Path, entries: &[Entry]) -> Result<()> {
         let ssh = home.join(".ssh");
+        for (name, cert) in &extras.default_certificates {
+            ensure!(
+                extras.defaults.contains_key(name),
+                "Missing default key for certificate"
+            );
+            keys::validate_certificate(cert)?;
+        }
         for (name, key) in &extras.defaults {
             pair(key, entries)?;
             if default_available(&ssh, name)? {
@@ -445,15 +462,24 @@ impl Extras {
                 if let Some(text) = public {
                     keys::write(&path.with_extension("pub"), text)?;
                 }
+                let cert = self.default_certificates.get(name);
+                let cert_name = format!("{name}-cert.pub");
+                if let Some(text) = cert {
+                    keys::validate_certificate(text)?;
+                    keys::write(&dir.path().join(&cert_name), text)?;
+                }
                 // Link into place only after the entire key has been written. Never overwrite.
-                fs::hard_link(&path, ssh.join(name))?;
+                if cert.is_some() {
+                    fs::hard_link(dir.path().join(&cert_name), ssh.join(&cert_name))?;
+                }
                 if public.is_some() {
                     fs::hard_link(path.with_extension("pub"), ssh.join(format!("{name}.pub")))?;
                 }
+                fs::hard_link(&path, ssh.join(name))?;
                 restored += 1;
             }
             report += &format!(
-                " Restored {restored} default keys, kept {} local pairs.",
+                " Restored {restored} default keys, kept {} local key sets.",
                 self.defaults.len() - restored
             );
         }

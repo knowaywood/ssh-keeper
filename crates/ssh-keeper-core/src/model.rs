@@ -41,6 +41,9 @@ pub struct HostProfile {
     /// Optional path to private key (`IdentityFile`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
+    /// OpenSSH user certificate associated with this identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_file: Option<String>,
     /// Optional jump host (`ProxyJump`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_jump: Option<String>,

@@ -81,6 +81,7 @@ export interface BackupPreview {
   repairs: string[];
   existing_keys: string[];
   keys: number;
+  certificates: string[];
   passwords: number;
   kept_passwords: number;
   defaults: string[];
@@ -136,6 +137,7 @@ export const api = {
         port: req.port || 22,
         user: req.user,
         identity_file: req.identity_file ?? null,
+        certificate_file: req.certificate_file ?? null,
         proxy_jump: req.proxy_jump ?? null,
         remote_path: req.remote_path ?? null,
         notes: req.notes ?? null,

@@ -63,6 +63,24 @@ public final class ShellService extends Service {
         tab.start(login, jump, encrypted, saved);
     }
 
+    static org.json.JSONArray recent(Context context) {
+        String saved = context.getSharedPreferences("connections", MODE_PRIVATE).getString("recent", "[]");
+        try { return new org.json.JSONArray(saved); }
+        catch (org.json.JSONException e) { return new org.json.JSONArray(); }
+    }
+
+    private void recordConnection(String account, boolean temporary) {
+        org.json.JSONArray previous = recent(this), next = new org.json.JSONArray();
+        try {
+            next.put(new org.json.JSONObject().put("account", account).put("temporary", temporary));
+            for (int i = 0; i < previous.length() && next.length() < 5; i++) {
+                org.json.JSONObject item = previous.optJSONObject(i);
+                if (item != null && !account.equals(item.optString("account"))) next.put(item);
+            }
+            getSharedPreferences("connections", MODE_PRIVATE).edit().putString("recent", next.toString()).apply();
+        } catch (org.json.JSONException ignored) { /* History is optional. */ }
+    }
+
     private void disconnectAll() {
         for (Tab tab : new java.util.ArrayList<>(tabs)) tab.disconnect();
     }
@@ -72,9 +90,23 @@ public final class ShellService extends Service {
         super.onDestroy();
     }
 
-    private synchronized boolean remember(SharedPreferences pins, String endpoint, String key) {
+    private synchronized boolean remember(SharedPreferences pins, String endpoint, String key, String record) {
         String pinned = pins.getString(endpoint, null);
-        return pinned == null ? pins.edit().putString(endpoint, key).commit() : pinned.equals(key);
+        if (pinned != null && !pinned.equals(key)) return false;
+        return pins.edit().putString(endpoint, key).putString(HostTrust.RECORD + endpoint, record).commit();
+    }
+
+    static final class Challenge {
+        final String account, instruction;
+        final String[] fields;
+        final boolean[] echo;
+        final CompletableFuture<String[]> response = new CompletableFuture<>();
+        Challenge(String account, String instruction, String[] fields, boolean[] echo) {
+            this.account = account;
+            this.instruction = instruction;
+            this.fields = fields;
+            this.echo = echo;
+        }
     }
 
     final class Tab {
@@ -84,8 +116,32 @@ public final class ShellService extends Service {
         private int size;
         private volatile Connection current;
         private volatile CompletableFuture<Boolean> decision;
-        String address, pending, verifying, status;
+        String address, pending, verifying, status, preview;
         boolean ready;
+        Challenge challenge;
+        final java.util.Map<String, String> forwards = new java.util.LinkedHashMap<>();
+
+        void forward(String mode, int port, String host, int destination, boolean remove,
+                     java.util.function.Consumer<String> finished) {
+            Connection c = current;
+            if (!ready || c == null) { finished.accept("Session ended"); return; }
+            String label = mode + " " + port;
+            if (!remove && forwards.containsKey(label)) { finished.accept("Port already forwarded"); return; }
+            writer.execute(() -> {
+                try {
+                    if (mode.equals("Dynamic")) c.dynamic(port, remove);
+                    else c.forward(mode.equals("Remote"), port, host, destination, remove);
+                    main.post(() -> {
+                        if (current != c) return;
+                        if (remove) forwards.remove(label);
+                        else forwards.put(label, mode.equals("Dynamic") ? "SOCKS5" : host + ":" + destination);
+                        finished.accept(null);
+                    });
+                } catch (Exception error) {
+                    main.post(() -> { if (current == c) finished.accept("Could not change forwarding. Check port and server permissions."); });
+                }
+            });
+        }
 
         RemoteFiles files() throws Exception {
             Connection c = current;
@@ -109,8 +165,9 @@ public final class ShellService extends Service {
             SharedPreferences hosts = getSharedPreferences("accounts", MODE_PRIVATE);
             SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
             String original = hosts.getString(account, null);
-            String via = jump == null ? null : jump.account();
-            String originalJump = via == null ? null : hosts.getString(via, null);
+            java.util.Map<String, String> gateways = new java.util.HashMap<>();
+            for (Connection.Login hop = jump; hop != null; hop = hop.upstream)
+                if (hop.savedGatewayPassword) gateways.put(hop.account(), hosts.getString(hop.account(), null));
             Connection c = new Connection();
             current = c;
             status = "Connecting";
@@ -121,7 +178,7 @@ public final class ShellService extends Service {
                 String result = "Session ended";
                 try {
                     c.run(login, jump, new Connection.Events() {
-                        public void verify(String endpoint, String key) throws IOException {
+                        public void verify(String endpoint, String key, String record) throws IOException {
                             SharedPreferences pins = getSharedPreferences("pins", MODE_PRIVATE);
                             String old = pins.getString(endpoint, null);
                             if (old != null) {
@@ -129,6 +186,8 @@ public final class ShellService extends Service {
                                     main.post(() -> finish(c, "Host key changed. Login blocked. Verify the new key with your administrator."));
                                     throw new IOException();
                                 }
+                                if (!pins.contains(HostTrust.RECORD + endpoint) && !remember(pins, endpoint, key, record))
+                                    throw new IOException("Cannot save host key");
                                 return;
                             }
                             CompletableFuture<Boolean> answer = new CompletableFuture<>();
@@ -142,22 +201,48 @@ public final class ShellService extends Service {
                             });
                             try {
                                 if (!answer.get(90, TimeUnit.SECONDS) || current != c ||
-                                    !remember(pins, endpoint, key)) throw new IOException();
+                                    !remember(pins, endpoint, key, record)) throw new IOException();
                             } catch (InterruptedException | ExecutionException | TimeoutException e) {
                                 throw new IOException(e);
                             }
+                        }
+                        public void gatewayPassword(String via, boolean accepted) {
+                            main.post(() -> {
+                                String previous = gateways.get(via);
+                                if (current != c || previous == null || !previous.equals(hosts.getString(via, null))) return;
+                                if (!accepted) { settings.edit().putBoolean("paused:" + via, true).apply(); return; }
+                                try {
+                                    org.json.JSONObject updated = new org.json.JSONObject(previous).put("verified", true);
+                                    hosts.edit().putString(via, updated.toString()).apply();
+                                    settings.edit().remove("paused:" + via).apply();
+                                } catch (org.json.JSONException ignored) {}
+                            });
+                        }
+                        public String[] prompt(String account, String message, String[] fields, boolean[] echo) {
+                            Challenge request = new Challenge(account, message, fields, echo);
+                            main.post(() -> {
+                                if (current != c) { request.response.complete(null); return; }
+                                challenge = request;
+                                status = "Authentication required";
+                                if (selected == null || selected == Tab.this) select(Tab.this);
+                            });
+                            try { return request.response.get(120, TimeUnit.SECONDS); }
+                            catch (Exception interrupted) { return null; }
+                            finally { main.post(() -> { if (challenge == request) challenge = null; }); }
                         }
                         public void ready() {
                             main.post(() -> {
                                 if (current != c) return;
                                 ready = true;
+                                recordConnection(account, original == null);
                                 status = "Connected";
-                                if (encrypted != null && c.passwordAttempted() && original != null && original.equals(hosts.getString(account, null))) {
+                                if ((usedSavedPassword || encrypted != null) && c.passwordAttempted() && original != null && original.equals(hosts.getString(account, null))) {
                                     try {
-                                        org.json.JSONObject updated = new org.json.JSONObject(original).put("secret", encrypted);
+                                        org.json.JSONObject updated = new org.json.JSONObject(original).put("verified", true);
+                                        if (encrypted != null) updated.put("secret", encrypted);
                                         hosts.edit().putString(account, updated.toString()).apply();
                                         settings.edit().remove("paused:" + account).apply();
-                                        status = "Connected · Password saved";
+                                        if (encrypted != null) status = "Connected · Password saved";
                                     } catch (org.json.JSONException e) { status = "Connected · Could not save password"; }
                                 }
                                 changed();
@@ -177,11 +262,7 @@ public final class ShellService extends Service {
                     });
                 } catch (Exception | LinkageError e) {
                     if (c.gatewayRejected()) {
-                        main.post(() -> {
-                            if (current == c && originalJump != null && originalJump.equals(hosts.getString(via, null)))
-                                settings.edit().putBoolean("paused:" + via, true).apply();
-                        });
-                        result = "Jump host password rejected. Autofill paused. Update the password for " + via + ".";
+                        result = "Jump host password rejected. Check the gateway credentials.";
                     } else if (usedSavedPassword && c.authenticationFailed(e)) {
                         main.post(() -> {
                             if (current == c && original != null && original.equals(hosts.getString(account, null)))
@@ -214,10 +295,14 @@ public final class ShellService extends Service {
             if (current != c) return;
             current = null;
             ready = false;
+            if (challenge != null) challenge.response.complete(null);
+            challenge = null;
+            forwards.clear();
             pending = null;
             if (decision != null) decision.complete(false);
             decision = null;
             new Thread(c::close).start();
+            preview = null;
             history.clear();
             size = 0;
             status = message;

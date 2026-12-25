@@ -1,4 +1,22 @@
 <resources>
-    <style name="KeeperDark" parent="Theme.AppCompat.NoActionBar" />
-    <style name="KeeperLight" parent="Theme.AppCompat.Light.NoActionBar" />
+    <style name="KeeperDark" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:colorAccent">#93C5FD</item>
+        <item name="android:colorBackground">#0B1120</item>
+        <item name="android:alertDialogTheme">@style/KeeperDialogDark</item>
+    </style>
+    <style name="KeeperLight" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:colorAccent">#1D4ED8</item>
+        <item name="android:colorBackground">#F4F6FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:alertDialogTheme">@style/KeeperDialogLight</item>
+    </style>
+    <style name="KeeperDialogDark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#93C5FD</item>
+        <item name="android:colorBackgroundFloating">#111827</item>
+    </style>
+    <style name="KeeperDialogLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#1D4ED8</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+    </style>
 </resources>

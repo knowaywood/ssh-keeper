@@ -16,14 +16,21 @@ window.Keeper = {
     setTimeout(() => {
       term.input('a');
       const line = term.buffer.active.getLine(0).translateToString(true);
-      if (line === '你好' && replies.join('') === 'a' && term.options.fontSize === 15)
+      const light = new URLSearchParams(location.search).get("theme") === "light";
+      const { background, foreground, cursor } = term.options.theme;
+      if (line === '你好' && replies.join('') === 'a' && term.options.fontSize === 15 &&
+          term.options.scrollback === 1000 && background === (light ? "#f4f6fb" : "#0b1120") &&
+          foreground === (light ? "#0f172a" : "#f1f5f9") && cursor === (light ? "#2563eb" : "#3b82f6"))
         document.body.dataset.passed = 'true';
     }, 500);
   }
 };
 JS
-"${CHROME:-google-chrome}" --headless --disable-gpu --disable-background-networking \
-  --user-data-dir="$tmp/profile" --virtual-time-budget=2000 --dump-dom \
-  "file://$tmp/assets/terminal.html?size=15" >"$tmp/render.html"
-grep -o '<body[^>]*>' "$tmp/render.html"
-grep -q 'data-passed="true"' "$tmp/render.html"
+for theme in dark light; do
+  echo "$theme"
+  "${CHROME:-google-chrome}" --headless --disable-gpu --disable-background-networking \
+    --user-data-dir="$tmp/profile" --virtual-time-budget=2000 --dump-dom \
+    "file://$tmp/assets/terminal.html?size=15&buffer=1000&theme=$theme" >"$tmp/render.html"
+  grep -o '<body[^>]*>' "$tmp/render.html"
+  grep -q 'data-passed="true"' "$tmp/render.html"
+done

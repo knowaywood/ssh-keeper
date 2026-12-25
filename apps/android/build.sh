@@ -19,6 +19,7 @@ fetch fit.tgz https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.10.0.tgz
 tmp=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cp -r assets "$tmp/"
+cp ../../packages/ui/theme.css "$tmp/assets/"
 tar -xOf "$out/xterm.tgz" package/lib/xterm.js > "$tmp/assets/xterm.js"
 tar -xOf "$out/xterm.tgz" package/css/xterm.css > "$tmp/assets/xterm.css"
 tar -xOf "$out/fit.tgz" package/lib/addon-fit.js > "$tmp/assets/fit.js"

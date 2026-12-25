@@ -15,7 +15,7 @@ public class TestShell {
                     "gateway", 30, 3, "bad".getBytes(StandardCharsets.UTF_8), null) : null;
                 connection.run(new Connection.Login("127.0.0.1", Integer.parseInt(args[0]), user, 30, 3,
                     (user.equals("wrong") ? "bad" : "test-" + user).getBytes(StandardCharsets.UTF_8), null), jump, new Connection.Events() {
-                        public void verify(String endpoint, String key) throws IOException {
+                        public void verify(String endpoint, String key, String record) throws IOException {
                             if (!key.equals(args[1])) throw new AssertionError(key);
                             verified[0] = true;
                             if (user.equals("reject")) throw new IOException();

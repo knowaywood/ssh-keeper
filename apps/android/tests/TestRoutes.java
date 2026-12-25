@@ -16,15 +16,17 @@ public class TestRoutes {
             runs.add(pool.submit(() -> {
                 boolean routed = user.equals("inside");
                 Connection.Login gateway = new Connection.Login("127.0.0.1", port, "gateway", 30, 3,
-                    "test-gateway".getBytes(UTF_8), null);
+                    args.length == 5 ? "test-gateway".getBytes(UTF_8) : "test-pass".getBytes(UTF_8),
+                    args.length == 5 ? null : Files.readAllBytes(Paths.get(args[5])));
                 Connection.Login target = new Connection.Login(routed ? "internal.test" : "127.0.0.1",
                     routed ? 2222 : port, user, 30, 3, "test-pass".getBytes(UTF_8),
                     Files.readAllBytes(Paths.get(routed ? args[4] : args[1])));
+                if (routed && args.length == 7) target.certificate = Files.readAllBytes(Paths.get(args[6]));
                 Connection c = new Connection();
                 List<String> checks = new ArrayList<>();
                 ByteArrayOutputStream reply = new ByteArrayOutputStream();
                 c.run(target, routed ? gateway : null, new Connection.Events() {
-                    public void verify(String endpoint, String key) {
+                    public void verify(String endpoint, String key, String record) {
                         checks.add(endpoint);
                         assert key.equals(endpoint.equals("internal.test:2222") ? args[3] : args[2]);
                     }
@@ -54,6 +56,7 @@ public class TestRoutes {
                 assert reply.toString("UTF-8").equals(user + ":" + user);
                 assert !c.passwordAttempted();
                 assert Arrays.equals(target.key, new byte[target.key.length]);
+                if (target.certificate != null) assert Arrays.equals(target.certificate, new byte[target.certificate.length]);
                 return null;
             }));
         }
