@@ -3,6 +3,7 @@ package io.sshkeeper.mobile;
 import com.jcraft.jsch.*;
 import java.io.*;
 import java.util.*;
+import java.util.function.LongConsumer;
 
 final class RemoteFiles implements AutoCloseable {
     private final ChannelSftp channel;
@@ -50,10 +51,22 @@ final class RemoteFiles implements AutoCloseable {
             .thenComparing(item -> item.name, String.CASE_INSENSITIVE_ORDER));
         return items;
     }
-    void download(String path, OutputStream output) throws SftpException {
-        channel.get(literal(path), output);
+    private static SftpProgressMonitor monitor(LongConsumer progress) {
+        return new SftpProgressMonitor() {
+            private long bytes;
+            public void init(int op, String src, String dst, long total) { bytes = 0; }
+            public boolean count(long delta) {
+                bytes += delta;
+                progress.accept(bytes);
+                return true;
+            }
+            public void end() {}
+        };
     }
-    void upload(String path, InputStream input) throws SftpException, IOException {
+    void download(String path, OutputStream output, LongConsumer progress) throws SftpException {
+        channel.get(literal(path), output, monitor(progress));
+    }
+    void upload(String path, InputStream input, LongConsumer progress) throws SftpException, IOException {
         try {
             channel.lstat(literal(path));
             throw new IOException("File already exists. Choose another name.");
@@ -62,7 +75,7 @@ final class RemoteFiles implements AutoCloseable {
         }
         String temp = literal(path + ".upload-" + UUID.randomUUID());
         try {
-            channel.put(input, temp);
+            channel.put(input, temp, monitor(progress));
             channel.rename(temp, literal(path));
         } catch (SftpException e) {
             try { channel.rm(temp); } catch (SftpException ignored) {}

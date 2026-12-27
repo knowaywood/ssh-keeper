@@ -110,7 +110,9 @@ export interface MobileDashboard {
   hosts: HostView[];
   defaults: KeepaliveConfig;
   theme: "light" | "dark";
-  sessions: { id: string; address: string; status: string; preview?: string | null }[];
+  pinned: string[];
+  retry: string | null;
+  sessions: { id: string; number: number; address: string; status: string; preview?: string | null }[];
   status: string | null;
   ready: boolean;
 }

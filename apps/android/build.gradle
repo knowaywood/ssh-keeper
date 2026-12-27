@@ -20,11 +20,15 @@ apply plugin: 'org.jetbrains.kotlin.android'
 
 def staging = file('../../target/android')
 def config = new groovy.json.JsonSlurper().parse(file('src-tauri/tauri.conf.json'))
+def abi = System.getenv('KEEPER_ANDROID_ABI') ?: 'arm64-v8a'
 android {
     namespace 'io.sshkeeper.mobile'
     compileSdk 36
     buildFeatures { buildConfig = true }
     defaultConfig {
+        // Other architectures can still be present in the shared JNI staging directory.
+        ndk { abiFilters abi }
+        buildConfigField 'boolean', 'IS_X86_64', (abi == 'x86_64').toString()
         def preview = project.hasProperty('keeperPreview')
         applicationId preview ? config.identifier + '.preview' : config.identifier
         manifestPlaceholders = [keeperLabel: preview ? 'SSH Keeper Preview' : 'SSH Keeper']
@@ -44,6 +48,9 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    // Distribute a compressed standalone APK. Android extracts the native library at install time.
+    packaging.dex.useLegacyPackaging = true
+    packaging.jniLibs.useLegacyPackaging = true
     packaging.resources.excludes += ['META-INF/versions/**', 'META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/INDEX.LIST']
 }
 dependencies {

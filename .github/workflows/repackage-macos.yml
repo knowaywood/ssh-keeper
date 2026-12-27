@@ -1,0 +1,52 @@
+name: Repackage macOS v0.1.16
+on:
+  push:
+    branches: [release/v0.1.16-refresh]
+    paths: [.github/workflows/repackage-macos.yml]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    steps:
+      - name: Verify the original release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.1.16 --repo "$GITHUB_REPOSITORY" -p ssh-keeper-gui-macos-arm64.app.tar.gz
+          echo '1bd176d0289b90eb785978c82489043043b324ac0cfebee16e365c1ca39888bf  ssh-keeper-gui-macos-arm64.app.tar.gz' | shasum -a 256 -c -
+          mkdir image out
+          tar -xzf ssh-keeper-gui-macos-arm64.app.tar.gz -C image
+      - name: Sign the proxy and application and build both packages
+        run: |
+          set -euo pipefail
+          app="image/SSH Keeper.app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 0.1.16
+          codesign --force --sign - "$app/Contents/MacOS/ssh-keeper-proxy"
+          codesign --force --sign - "$app"
+          ln -s /Applications image/Applications
+          COPYFILE_DISABLE=1 tar -czf out/ssh-keeper-gui-macos-arm64.app.tar.gz -C image "SSH Keeper.app"
+          hdiutil create -format UDZO -fs HFS+ -volname "SSH Keeper" -srcfolder image out/ssh-keeper-gui-macos-arm64.dmg
+      - name: Verify both packaged apps and test the proxy
+        run: |
+          set -euo pipefail
+          mkdir mounted extracted
+          hdiutil verify out/*.dmg
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" out/*.dmg
+          trap 'hdiutil detach "$PWD/mounted"' EXIT
+          tar -xzf out/*.tar.gz -C extracted
+          for dir in mounted extracted; do
+            app="$dir/SSH Keeper.app"
+            test -s "$app/Contents/_CodeSignature/CodeResources"
+            for file in "$app/Contents/MacOS/"*; do lipo "$file" -verify_arch arm64; done
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/ssh-keeper-proxy"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --display --verbose=2 "$app"
+            test "$("$app/Contents/MacOS/ssh-keeper-proxy" --ssh-keeper-proxy-version)" = 0.1.16
+          done
+          shasum -a 256 out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-0.1.16-signed
+          path: out/*
+          compression-level: 0

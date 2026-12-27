@@ -21,10 +21,41 @@ public final class ShellService extends Service {
     final java.util.List<Tab> tabs = new java.util.ArrayList<>();
     Tab selected;
     String status;
+    Retry retry;
+
+    // Only routing information survives a lost connection. Login must acquire credentials again.
+    static final class Retry {
+        final String id, account, user, host, route;
+        final int port;
+        final boolean saved;
+        Retry(String id, Connection.Login login, boolean saved) {
+            this.id = id;
+            this.saved = saved;
+            account = login.account();
+            user = login.user;
+            host = login.host;
+            port = login.port;
+            route = login.route;
+        }
+    }
 
     @Override public IBinder onBind(Intent intent) { return new Local(); }
     boolean active() { return selected != null; }
-    void attach(Listener ui) { listener = ui; }
+    void attach(Listener ui) {
+        if (listener == null) background(false);
+        listener = ui;
+    }
+    void detach(Listener ui) {
+        if (listener != ui) return;
+        listener = null;
+        background(true);
+    }
+    private void background(boolean hidden) {
+        for (Tab tab : tabs) {
+            Connection c = tab.current;
+            if (tab.ready && c != null) c.background(hidden);
+        }
+    }
     void select(Tab tab) {
         if (tab != null && !tabs.contains(tab)) return;
         selected = tab;
@@ -56,9 +87,15 @@ public final class ShellService extends Service {
     void connect(Connection.Login login, Connection.Login jump, String encrypted, boolean saved) {
         if (tabs.isEmpty()) startForegroundService(new Intent(this, ShellService.class));
         Tab tab = new Tab();
+        for (Tab existing : tabs) {
+            if (!login.account().equals(existing.address)) continue;
+            if (existing.number == 0) existing.number = 1;
+            tab.number = Math.max(tab.number, existing.number + 1);
+        }
         tabs.add(tab);
         selected = tab;
         status = null;
+        retry = null;
         updateNotification();
         tab.start(login, jump, encrypted, saved);
     }
@@ -111,9 +148,12 @@ public final class ShellService extends Service {
 
     final class Tab {
         final String id = java.util.UUID.randomUUID().toString();
+        int number;
+        private Retry destination;
         private final ExecutorService writer = Executors.newSingleThreadExecutor();
         private final ArrayDeque<byte[]> history = new ArrayDeque<>();
         private int size;
+        long received;
         private volatile Connection current;
         private volatile CompletableFuture<Boolean> decision;
         String address, pending, verifying, status, preview;
@@ -148,12 +188,20 @@ public final class ShellService extends Service {
             if (c == null || !ready) throw new IOException("Connect to a host first");
             return c.files();
         }
-        byte[] snapshot() {
-            byte[] bytes = new byte[size];
+        byte[] snapshot() { return since(received - size); }
+        // null means the view fell behind the retained history and needs a fresh terminal.
+        byte[] since(long position) {
+            long missing = received - position;
+            if (missing < 0 || missing > size) return null;
+            byte[] bytes = new byte[(int) missing];
+            int skip = size - bytes.length;
             int offset = 0;
             for (byte[] chunk : history) {
-                System.arraycopy(chunk, 0, bytes, offset, chunk.length);
-                offset += chunk.length;
+                if (skip >= chunk.length) { skip -= chunk.length; continue; }
+                int length = chunk.length - skip;
+                System.arraycopy(chunk, skip, bytes, offset, length);
+                offset += length;
+                skip = 0;
             }
             return bytes;
         }
@@ -165,6 +213,7 @@ public final class ShellService extends Service {
             SharedPreferences hosts = getSharedPreferences("accounts", MODE_PRIVATE);
             SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
             String original = hosts.getString(account, null);
+            destination = new Retry(id, login, original != null);
             java.util.Map<String, String> gateways = new java.util.HashMap<>();
             for (Connection.Login hop = jump; hop != null; hop = hop.upstream)
                 if (hop.savedGatewayPassword) gateways.put(hop.account(), hosts.getString(hop.account(), null));
@@ -175,7 +224,7 @@ public final class ShellService extends Service {
             new Thread(() -> {
                 // Bound pending UI work even if a command streams data continuously.
                 Semaphore slots = new Semaphore(32);
-                String result = "Session ended";
+                String result;
                 try {
                     c.run(login, jump, new Connection.Events() {
                         public void verify(String endpoint, String key, String record) throws IOException {
@@ -234,6 +283,7 @@ public final class ShellService extends Service {
                             main.post(() -> {
                                 if (current != c) return;
                                 ready = true;
+                                if (listener == null) c.background(true);
                                 recordConnection(account, original == null);
                                 status = "Connected";
                                 if ((usedSavedPassword || encrypted != null) && c.passwordAttempted() && original != null && original.equals(hosts.getString(account, null))) {
@@ -254,12 +304,14 @@ public final class ShellService extends Service {
                                 slots.release();
                                 if (current != c) return;
                                 history.add(bytes);
+                                received += bytes.length;
                                 size += bytes.length;
                                 while (size > 128 * 1024) size -= history.remove().length;
                                 if (listener != null && selected == Tab.this) listener.data(bytes);
                             });
                         }
                     });
+                    result = c.endReason();
                 } catch (Exception | LinkageError e) {
                     if (c.gatewayRejected()) {
                         result = "Jump host password rejected. Check the gateway credentials.";
@@ -290,9 +342,13 @@ public final class ShellService extends Service {
             Connection c = current;
             if (c != null) writer.execute(() -> c.resize(cols, rows));
         }
-        void disconnect() { if (current != null) finish(current, "Disconnected"); }
+        void disconnect() {
+            destination = null;
+            if (current != null) finish(current, "Disconnected");
+        }
         private void finish(Connection c, String message) {
             if (current != c) return;
+            boolean canRetry = ready && destination != null;
             current = null;
             ready = false;
             if (challenge != null) challenge.response.complete(null);
@@ -309,10 +365,13 @@ public final class ShellService extends Service {
             writer.shutdownNow();
             tabs.remove(this);
             updateNotification();
-            if (selected == this) {
+            if (selected == this || canRetry) {
                 ShellService.this.status = address + " · " + message;
+                retry = canRetry ? destination : null;
+            }
+            if (selected == this) {
                 select(null);
-            } else if (selected == null && listener != null) listener.changed();
+            } else if (listener != null) listener.changed();
         }
     }
 }

@@ -27,14 +27,48 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     private boolean light;
     private FileBrowser browser;
     private ShellService.Tab displayed;
-    private TextView state;
-    private boolean loaded;
+    private TerminalControls controls;
+    private TerminalActions terminalActions;
+    private boolean loaded, started;
+    private long rendered;
     private AlertDialog trust;
+    private AlertDialog passwordDialog;
+    private boolean resumed, revealing, configExportPending;
+
+    @Override protected void onStart() {
+        super.onStart();
+        started = true;
+        if (service != null) attachSessions();
+    }
+
+    private void attachSessions() {
+        service.attach(this);
+        changed();
+        if (!loaded || displayed == null) return;
+        if (rendered < 0) restoreTerminal();
+        else if (rendered != displayed.received) {
+            byte[] missed = displayed.since(rendered);
+            if (missed == null) {
+                closeView();
+                changed();
+            } else data(missed);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        if (passwordDialog != null) passwordDialog.dismiss();
+        super.onPause();
+    }
     private final ServiceConnection binding = new ServiceConnection() {
         public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((ShellService.Local) binder).service();
-            service.attach(MainActivity.this);
-            changed();
+            if (started) attachSessions();
         }
         public void onServiceDisconnected(ComponentName name) {
             service = null;
@@ -53,7 +87,6 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             MUTED = 0xff64748b; ACCENT = 0xff1d4ed8;
         }
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         getWindow().setDecorFitsSystemWindows(false);
         hosts = getSharedPreferences("accounts", MODE_PRIVATE);
         update = new AppUpdate(this, this::refreshDashboard);
@@ -79,17 +112,35 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         });
     }
 
+    private void setTerminalBars(boolean inTerminal) {
+        if (!light) return;
+        findViewById(android.R.id.content).setBackgroundColor(inTerminal ? TerminalControls.PANEL : BG);
+        WindowInsetsController controller = getWindow().getInsetsController();
+        int icons = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS |
+            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        if (controller != null) controller.setSystemBarsAppearance(inTerminal ? 0 : icons, icons);
+    }
+
     private void attachTerminal() {
+        setTerminalBars(true);
         if (root.getParent() == null) addContentView(root, new ViewGroup.LayoutParams(-1, -1));
         root.bringToFront();
         if (dashboard != null) dashboard.setVisibility(View.GONE);
     }
 
+    @Override protected void onStop() {
+        started = false;
+        if (service != null) service.detach(this);
+        if (activeTransfer != null) activeTransfer.background();
+        super.onStop();
+    }
+
     @Override public void onDestroy() {
+        if (activeTransfer != null) activeTransfer.dismiss();
         certificateResult = null;
         if (update != null) update.cancel();
         cancelKey();
-        if (service != null) service.attach(null);
+        if (service != null) service.detach(this);
         unbindService(binding);
         closeView();
         super.onDestroy();
@@ -174,6 +225,8 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         if (trust != null) { trust.dismiss(); trust = null; }
         if (browser != null) { browser.close(); browser = null; }
         displayed = null;
+        if (terminalActions != null) { terminalActions.close(); terminalActions = null; }
+        controls = null;
         root.removeAllViews();
         if (terminal != null) { terminal.destroy(); terminal = null; }
         loaded = false;
@@ -186,9 +239,9 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     private int misses(JSONObject h) {
         return h.optInt("misses", settings.getInt("misses", 3));
     }
-    private static final String[] SHORTCUTS = {"Esc", "Tab", "Ctrl+C", "Ctrl+D", "↑", "↓", "←", "→", "Enter",
+    private static final String[] SHORTCUTS = {"Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→", "Ctrl+D", "Enter",
         "Ctrl+A", "Ctrl+E", "Ctrl+L", "Ctrl+R", "Ctrl+Z", "Home", "End", "PgUp", "PgDn", "/", "|", "~"};
-    private static final String[] SEQUENCES = {"\033", "\t", "\003", "\004", "\033[A", "\033[B", "\033[D", "\033[C", "\r",
+    private static final String[] SEQUENCES = {"\033", "\t", "\003", "\033[D", "\033[A", "\033[B", "\033[C", "\004", "\r",
         "\001", "\005", "\014", "\022", "\032", "\033[H", "\033[F", "\033[5~", "\033[6~", "/", "|", "~"};
 
     private Set<String> shortcuts() {
@@ -209,18 +262,10 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     }
 
     private void togglePreviews() {
-        if (settings.getBoolean("previews", false)) {
-            settings.edit().putBoolean("previews", false).apply();
-            for (ShellService.Tab tab : service.tabs) tab.preview = null;
-            refreshDashboard();
-            return;
-        }
-        new AlertDialog.Builder(this).setTitle("Show terminal previews?")
-            .setMessage("Previews may show sensitive output on the Sessions tab. They stay in memory until you disconnect or turn previews off.")
-            .setNegativeButton("Cancel", null).setPositiveButton("Enable", (d, w) -> {
-                settings.edit().putBoolean("previews", true).apply();
-                refreshDashboard();
-            }).show();
+        boolean enable = !settings.getBoolean("previews", false);
+        settings.edit().putBoolean("previews", enable).apply();
+        if (!enable) for (ShellService.Tab tab : service.tabs) tab.preview = null;
+        refreshDashboard();
     }
 
     private void preferences() {
@@ -265,24 +310,60 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     }
 
     private static final int OPEN_BACKUP = 13, SAVE_BACKUP = 14;
-    private byte[] pendingBackup;
+    private PendingExport pendingBackup;
     private boolean backupBusy;
-    private String pendingRecovery;
+    private Transfer activeTransfer;
+    // Read the URI only once. Some providers grant a single stream, and the
+    // bytes authenticated by the recovery code must be the ones we preview.
+    private void readBackup(android.net.Uri uri) {
+        if (backupBusy || pendingBackup != null) return;
+        backupBusy = true;
+        new Thread(() -> {
+            try {
+                ByteArrayOutputStream file = new ByteArrayOutputStream();
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    byte[] buffer = new byte[8192];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) {
+                        if (file.size() + n > Backup.LIMIT) throw new IOException();
+                        file.write(buffer, 0, n);
+                    }
+                }
+                String text = file.toString("UTF-8");
+                String id = Backup.encrypted(text) ? "recovery:" + SshKeys.digest(file.toByteArray()) : null;
+                runOnUiThread(() -> {
+                    backupBusy = false;
+                    if (isDestroyed() || isFinishing()) return;
+                    if (id == null) new Transfer(new char[0], text).prepare();
+                    else unlockBackup(text, id);
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    backupBusy = false;
+                    if (!isDestroyed()) message("Could not read the backup. Check access and the 16 MiB limit.");
+                });
+            }
+        }, "backup-read").start();
+    }
 
-    private void unlockBackup(android.net.Uri source, String id) {
+    private void unlockBackup(String source, String id) {
         String recovery = settings.getString(id, null);
-        if (recovery == null) { backupPassword(source); return; }
-        new AlertDialog.Builder(this).setTitle("Unlock encrypted backup")
-            .setMessage("Use your screen lock or fingerprint to unlock this backup on this phone.")
-            .setNeutralButton("Enter code", (d,w) -> backupPassword(source))
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Unlock", (d,w) -> Vault.authenticate(this, id, Base64.getDecoder().decode(recovery), false,
-                bytes -> {
-                    char[] code = new String(bytes, StandardCharsets.UTF_8).toCharArray();
-                    Arrays.fill(bytes, (byte) 0);
-                    if (isDestroyed() || isFinishing()) { Arrays.fill(code, '\0'); return; }
-                    new Transfer(code, source).prepare();
-                }, this::message)).show();
+        byte[] blob;
+        try { blob = Base64.getDecoder().decode(recovery == null ? "" : recovery); }
+        catch (IllegalArgumentException invalid) { backupPassword(source); return; }
+        // An old saved code requires a per-use prompt. Ask for the portable code
+        // instead so importing never prompts for device credentials.
+        if (!Credentials.current(blob)) { backupPassword(source); return; }
+        backupBusy = true;
+        Credentials.use(this, id, blob, false, bytes -> {
+            backupBusy = false;
+            char[] code = new String(bytes, StandardCharsets.UTF_8).toCharArray();
+            Arrays.fill(bytes, (byte) 0);
+            new Transfer(code, source).prepare();
+        }, reason -> {
+            backupBusy = false;
+            if (!isDestroyed() && !isFinishing()) backupPassword(source);
+        });
     }
 
     private void exportBackup() {
@@ -294,14 +375,13 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         new Transfer(code, null).prepare();
     }
 
-    private void backupPassword(android.net.Uri source) {
+    private void backupPassword(String source) {
         LinearLayout form = column();
         pad(form, 20, 8);
         form.addView(label("Enter the recovery code or the original password for an older backup.", 14, MUTED));
         EditText phrase = field(form, "Recovery code or password", "", SECRET);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Import encrypted backup")
             .setView(form).setNegativeButton("Cancel", null).setPositiveButton("Continue", null).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
         dialog.getButton(-1).setOnClickListener(v -> {
             String pass = phrase.getText().toString();
@@ -312,7 +392,47 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         });
     }
 
-    private void saveEncrypted(byte[] encrypted, char[] code) {
+    // Holds only sealed data, never the transfer session or plaintext secrets.
+    private static final class PendingExport {
+        final byte[] encrypted;
+        final String recovery;
+        final Map<String, String> upgraded;
+        final Map<String, String> previous = new HashMap<>();
+        final Set<String> passwords = new HashSet<>();
+        boolean remember;
+
+        PendingExport(byte[] encrypted, String recovery, BackupBatch batch,
+                      Map<String, ?> original, Map<String, ?> prefs) {
+            this.encrypted = encrypted;
+            this.recovery = recovery;
+            this.upgraded = new LinkedHashMap<>(batch.upgraded);
+            for (String id : upgraded.keySet()) {
+                if (original.containsKey(id)) passwords.add(id);
+                previous.put(id, (String) (original.containsKey(id) ? original : prefs).get(id));
+            }
+        }
+
+        boolean finish(SharedPreferences accounts, SharedPreferences settings) {
+            SharedPreferences.Editor flags = settings.edit(), updates = accounts.edit();
+            if (remember) flags.putString("recovery:" + SshKeys.digest(encrypted), recovery);
+            boolean skipped = false;
+            for (Map.Entry<String, String> change : upgraded.entrySet()) {
+                String id = change.getKey(), old = previous.get(id);
+                boolean password = passwords.contains(id);
+                SharedPreferences store = password ? accounts : settings;
+                if (old == null || !old.equals(store.getString(id, null))) { skipped = true; continue; }
+                if (!password) flags.putString(id, change.getValue());
+                else try {
+                    updates.putString(id, new JSONObject(old).put("secret", change.getValue()).toString());
+                } catch (JSONException invalid) { skipped = true; }
+            }
+            flags.apply();
+            updates.apply();
+            return !skipped;
+        }
+    }
+
+    private void saveEncrypted(PendingExport pending, char[] code) {
         LinearLayout form = column();
         pad(form, 20, 8);
         form.addView(label("Save this code separately for other devices or if you reinstall the app.", 15, MUTED));
@@ -322,63 +442,97 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         text.setSaveEnabled(false);
         form.addView(text);
         CheckBox remember = new CheckBox(this);
-        remember.setText("Remember with device lock on this phone");
+        remember.setText("Remember code on this phone");
         remember.setChecked(true);
         form.addView(remember);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Save recovery code")
             .setView(form).setNegativeButton("Cancel", null)
             .setPositiveButton("Code saved · Export", (d,w) -> {
-                if (!remember.isChecked()) { chooseBackupFile(encrypted, null); return; }
-                Vault.authenticate(this, "recovery:" + SshKeys.digest(encrypted),
-                    text.getText().toString().getBytes(StandardCharsets.UTF_8), true,
-                    blob -> chooseBackupFile(encrypted, Base64.getEncoder().encodeToString(blob)), this::message);
+                pending.remember = remember.isChecked();
+                chooseBackupFile(pending);
             }).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.setOnDismissListener(d -> text.setText(""));
         dialog.show();
     }
 
-    private void chooseBackupFile(byte[] encrypted, String recovery) {
-        if (isDestroyed() || isFinishing()) return;
-        pendingBackup = encrypted;
-        pendingRecovery = recovery;
-        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
-            .putExtra(Intent.EXTRA_TITLE, "ssh-keeper.sshk"), SAVE_BACKUP);
+    private void chooseBackupFile(PendingExport pending) {
+        if (isDestroyed() || isFinishing() || pendingBackup != null) return;
+        pendingBackup = pending;
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                .putExtra(Intent.EXTRA_TITLE, "ssh-keeper.sshk"), SAVE_BACKUP);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            pendingBackup = null;
+            message("No file picker available.");
+        }
     }
 
-    private void writeBackup(android.net.Uri uri, byte[] data, String recovery) {
+    private void writeBackup(android.net.Uri uri, PendingExport pending) {
         backupBusy = true;
         new Thread(() -> {
-            boolean ok = false;
             try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
-                out.write(data);
-                ok = true;
-            } catch (Exception e) { ok = false; }
-            if (ok && recovery != null) settings.edit().putString("recovery:" + SshKeys.digest(data), recovery).apply();
-            String result = ok ? "Encrypted backup exported" : "Could not write backup. Export again.";
-            runOnUiThread(() -> { backupBusy = false; if (!isDestroyed()) message(result); });
+                out.write(pending.encrypted);
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    backupBusy = false;
+                    if (isDestroyed() || isFinishing()) return;
+                    new AlertDialog.Builder(this).setTitle("Could not save backup")
+                        .setMessage("The file may be incomplete. Choose a different location to retry with the same recovery code.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Choose another file", (d,w) -> chooseBackupFile(pending)).show();
+                });
+                return;
+            }
+            // A document provider can report failure on close, even after write succeeds.
+            runOnUiThread(() -> {
+                backupBusy = false;
+                boolean complete = pending.finish(hosts, settings);
+                if (!isDestroyed()) message(complete ? "Encrypted backup exported"
+                    : "Backup exported. Changed credentials were left untouched.");
+            });
         }, "backup-write").start();
     }
 
     private final class Transfer {
         final char[] pass;
-        final android.net.Uri source;
+        final String source;
         final Map<String, ?> original = hosts.getAll(), prefs = settings.getAll();
         Backup plan;
-        Iterator<String> pending, pendingKeys;
+        BackupBatch batch;
+        AlertDialog upgradeDialog;
+        int upgrading;
+        boolean processing;
         final SharedPreferences pins = getSharedPreferences("pins", MODE_PRIVATE);
         final Map<String, ?> trusted = pins.getAll();
         HostTrust trustPlan;
         boolean restoreSettings, restoreTrust, transferManual;
 
-        Transfer(char[] pass, android.net.Uri source) {
+        Transfer(char[] pass, String source) {
             this.pass = pass;
             this.source = source;
         }
 
+        void background() {
+            // Device credential prompts can themselves stop the activity. Only
+            // cancel when waiting in our own dialog with old values in memory.
+            if (upgradeDialog != null && upgradeDialog.isShowing()) {
+                upgradeDialog.dismiss();
+                upgradeDialog = null;
+                stop("Export canceled. Start again to unlock older credentials.");
+            }
+        }
+
+        void dismiss() {
+            if (!processing) stop(null);
+        }
+
         void stop(String reason) {
-            backupBusy = false;
+            if (activeTransfer == this) {
+                activeTransfer = null;
+                backupBusy = false;
+            }
+            if (batch != null) batch.clear();
             Arrays.fill(pass, '\0');
             if (plan != null) {
                 plan.keys.clear();
@@ -390,38 +544,22 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         }
 
         void prepare() {
+            if (isDestroyed() || isFinishing() || backupBusy) { stop(null); return; }
+            activeTransfer = this;
             backupBusy = true;
+            processing = true;
             new Thread(() -> {
                 try {
                     if (source == null) {
                         plan = Backup.export(original, prefs);
                         String known = HostTrust.export(plan.endpoints, trusted);
                         if (!known.isEmpty()) plan.entries.getJSONObject(0).getJSONObject("desktop").put("known_hosts", known);
-                    }
-                    else {
-                        ByteArrayOutputStream file = new ByteArrayOutputStream();
-                        try (InputStream in = getContentResolver().openInputStream(source)) {
-                            byte[] buffer = new byte[8192];
-                            int n;
-                            while ((n = in.read(buffer)) != -1) {
-                                if (file.size() + n > Backup.LIMIT) throw new IOException();
-                                file.write(buffer, 0, n);
-                            }
-                        }
-                        String text = file.toString("UTF-8");
-                        if (Backup.encrypted(text) && pass.length == 0) {
-                            String id = "recovery:" + SshKeys.digest(text.getBytes(StandardCharsets.UTF_8));
-                            runOnUiThread(() -> {
-                                stop(null);
-                                if (!isDestroyed() && !isFinishing()) unlockBackup(source, id);
-                            });
-                            return;
-                        }
-                        plan = Backup.preview(Backup.open(text, pass), original, prefs);
+                    } else {
+                        plan = Backup.preview(Backup.open(source, pass), original, prefs);
                         trustPlan = new HostTrust(plan.knownHosts, plan.endpoints, trusted);
                         Arrays.fill(pass, '\0');
                     }
-                    runOnUiThread(this::confirm);
+                    runOnUiThread(() -> { processing = false; confirm(); });
                 } catch (Exception e) {
                     runOnUiThread(() -> stop(source == null ? "Export failed. Check accounts and jump hosts."
                         : "Import failed. Check the passphrase and file format (16 MiB limit)."));
@@ -445,7 +583,8 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             if (importing && pass.length == 0) summary = "Plain JSON can contain readable passwords. Only import files you trust.\n\n" + summary;
             form.addView(label(summary, 15, WHITE));
             form.addView(label(plan.secrets.size() + " passwords · " + plan.keys.files.size()
-                + " private keys · " + plan.certificates + " user certificates. Canceling verification stops the entire transfer.", 14, MUTED));
+                + " private keys · " + plan.certificates + " user certificates."
+                + (importing ? "" : " Verify your device to export. Older credentials may need a one-time upgrade."), 14, MUTED));
             CheckBox options = new CheckBox(MainActivity.this), trust = new CheckBox(MainActivity.this);
             if (importing && !plan.preferences.isEmpty()) {
                 options.setText(plan.preferences.containsKey("theme")
@@ -494,71 +633,99 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             new AlertDialog.Builder(MainActivity.this).setTitle(importing ? "Confirm import" : "Confirm export")
                 .setView(scroll).setOnCancelListener(d -> stop(null)).setNegativeButton("Cancel", (d,w) -> stop(null))
                 .setPositiveButton("Continue", (d,w) -> {
+                    if (activeTransfer != this || batch != null) return;
                     restoreSettings = options.isChecked();
                     restoreTrust = trust.isChecked();
                     transferManual = includeManual.isChecked();
                     if (!includeKeys.isChecked()) plan.omitKeys(original);
                     if (!includePasswords.isChecked()) plan.omitPasswords();
-                    pending = plan.secrets.keySet().iterator();
-                    pendingKeys = plan.keys.files.keySet().iterator();
-                    if (!importing && !transferManual && !pending.hasNext() && !pendingKeys.hasNext()) Vault.verifyExport(MainActivity.this, this::next, this::stop);
-                    else next();
+                    batch = new BackupBatch(plan, prefs, transferManual);
+                    if (importing) {
+                        if (batch.empty()) commit();
+                        else process(new Credentials());
+                        return;
+                    }
+                    try { batch.findLegacy(); }
+                    catch (Exception error) { stop("Cannot read saved credentials."); return; }
+                    unlockNext(batch.legacy.keySet().iterator());
                 }).show();
         }
 
-        void nextKey(String id) {
-            JSONObject pair = plan.keys.files.get(id);
-            try {
-                byte[] data = source == null ? Base64.getDecoder().decode((String) prefs.get(id))
-                    : pair.remove("private").toString().getBytes(StandardCharsets.UTF_8);
-                Vault.authenticate(MainActivity.this, id, data, source != null, bytes -> {
-                    try {
-                        if (source == null) pair.put("private", new String(bytes, StandardCharsets.UTF_8));
-                        else plan.keys.metadata.put(id, Base64.getEncoder().encodeToString(bytes));
-                        new Handler(Looper.getMainLooper()).post(this::next);
-                    } catch (JSONException e) { stop("Could not convert SSH key"); }
-                    finally { Arrays.fill(bytes, (byte) 0); }
-                }, this::stop);
-            } catch (Exception error) { stop("Could not read SSH key"); }
+        // Old Android Keystore records are bound to separate per-use prompts.
+        // Don't start another prompt without a deliberate tap.
+        void unlockNext(Iterator<String> legacy) {
+            if (activeTransfer != this || isDestroyed() || isFinishing()) { stop(null); return; }
+            if (!legacy.hasNext()) {
+                // The last per-record unlock already verified this export. A
+                // wrapped v2 key, if present, still requires its own operation.
+                if (upgrading > 0 && !batch.needsOldKey) process(new Credentials());
+                else if (upgrading > 0) {
+                    upgradeDialog = new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Ready to export")
+                        .setMessage("Verify once to create the backup. Saved credentials will be upgraded only after the file is saved.")
+                        .setOnCancelListener(d -> stop(null)).setNegativeButton("Cancel", (d,w) -> stop(null))
+                        .setPositiveButton("Verify export", (d,w) -> {
+                            if (upgradeDialog != d || activeTransfer != this) return;
+                            upgradeDialog = null;
+                            verifyTransfer();
+                        }).show();
+                } else verifyTransfer();
+                return;
+            }
+            String id = legacy.next();
+            String item = plan.secrets.containsKey(id) ? id : id.equals(Backup.MANUAL) ? "Desktop SSH config"
+                : (String) prefs.get(SshKeys.LABEL + id);
+            upgradeDialog = new AlertDialog.Builder(MainActivity.this)
+                .setTitle("Upgrade saved credential " + (++upgrading) + " of " + batch.legacy.size())
+                .setMessage((item == null ? "SSH private key" : item)
+                    + "\n\nOlder credentials each need a device check for this export. "
+                    + "Saving the backup upgrades them. Future backups use one check.")
+                .setOnCancelListener(d -> stop(null)).setNegativeButton("Cancel", (d,w) -> stop(null))
+                .setPositiveButton("Unlock", (d,w) -> {
+                    if (upgradeDialog != d || activeTransfer != this) return;
+                    upgradeDialog = null;
+                    Vault.unlockOld(MainActivity.this, id, batch.legacy.get(id),
+                        "Unlock old credential " + upgrading + " of " + batch.legacy.size(), data -> {
+                            if (activeTransfer != this) { Arrays.fill(data, (byte) 0); return; }
+                            batch.legacy.put(id, data);
+                            unlockNext(legacy);
+                        }, this::stop);
+                }).show();
         }
 
-        void next() {
-            if (isDestroyed() || isFinishing()) { stop(null); return; }
-            if (transferManual) {
-                transferManual = false;
-                byte[] data = source == null ? Base64.getDecoder().decode((String) prefs.get(Backup.MANUAL))
-                    : plan.manual.toString().getBytes(StandardCharsets.UTF_8);
-                plan.manual = null;
-                Vault.authenticate(MainActivity.this, Backup.MANUAL, data, source != null, bytes -> {
-                    try {
-                        if (source == null) plan.entries.getJSONObject(0).getJSONObject("desktop")
-                            .put("manual", new JSONObject(new String(bytes, StandardCharsets.UTF_8)));
-                        else plan.keys.metadata.put(Backup.MANUAL, Base64.getEncoder().encodeToString(bytes));
-                        new Handler(Looper.getMainLooper()).post(this::next);
-                    } catch (JSONException error) { stop("Cannot restore desktop configuration"); }
-                    finally { Arrays.fill(bytes, (byte) 0); }
-                }, this::stop);
-                return;
-            }
-            if (pendingKeys.hasNext()) { nextKey(pendingKeys.next()); return; }
-            if (!pending.hasNext()) {
-                if (source == null) encrypt(); else commit();
-                return;
-            }
-            String key = pending.next();
-            JSONObject entry = plan.secrets.get(key), h = plan.accounts.get(key);
-            try {
-                byte[] input = source == null ? Base64.getDecoder().decode(h.getString("secret"))
-                    : entry.remove("password").toString().getBytes(StandardCharsets.UTF_8);
-                Vault.authenticate(MainActivity.this, key, input, source != null, bytes -> {
-                    try {
-                        if (source == null) entry.put("password", new String(bytes, StandardCharsets.UTF_8));
-                        else h.put("secret", Base64.getEncoder().encodeToString(bytes));
-                        new Handler(Looper.getMainLooper()).post(this::next);
-                    } catch (JSONException error) { stop("Could not convert password"); }
-                    finally { Arrays.fill(bytes, (byte) 0); }
-                }, this::stop);
-            } catch (Exception error) { stop("Could not read password"); }
+        void verifyTransfer() {
+            Credentials.verified(MainActivity.this, "Export encrypted backup", batch.needsOldKey,
+                this::process, this::stop);
+        }
+
+        void process(Credentials session) {
+            if (activeTransfer != this || isDestroyed() || isFinishing()) { session.close(); stop(null); return; }
+            processing = true;
+            new Thread(() -> {
+                try (Credentials ignored = session) {
+                    if (source != null) {
+                        batch.importFromArchive(session);
+                        runOnUiThread(() -> {
+                            if (isDestroyed() || isFinishing()) stop(null);
+                            else commit();
+                        });
+                    } else {
+                        batch.exportToArchive(session);
+                        byte[] encrypted = Backup.seal(plan.entries, pass);
+                        String id = "recovery:" + SshKeys.digest(encrypted);
+                        String recovery = Base64.getEncoder().encodeToString(
+                            session.convert(id, new String(pass).getBytes(StandardCharsets.UTF_8), true));
+                        runOnUiThread(() -> {
+                            if (!isDestroyed() && !isFinishing()) {
+                                saveEncrypted(new PendingExport(encrypted, recovery, batch, original, prefs), pass);
+                            }
+                            stop(null);
+                        });
+                    }
+                } catch (Exception e) {
+                    runOnUiThread(() -> stop("Could not process credentials or backup. Check the file and 16 MiB limit."));
+                }
+            }, "backup-credentials").start();
         }
 
         void commit() {
@@ -586,17 +753,6 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             if (restoreSettings && plan.preferences.containsKey("theme")) recreate(); else home();
         }
 
-        void encrypt() {
-            new Thread(() -> {
-                try {
-                    byte[] encrypted = Backup.seal(plan.entries, pass);
-                    runOnUiThread(() -> {
-                        if (!isDestroyed() && !isFinishing()) saveEncrypted(encrypted, pass);
-                        stop(null);
-                    });
-                } catch (Exception error) { runOnUiThread(() -> stop("Encryption failed. Check the backup size (16 MiB limit).")); }
-            }, "backup-encrypt").start();
-        }
     }
 
     private static final int PICK_CERTIFICATE = 16;
@@ -614,14 +770,15 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             catch (ActivityNotFoundException e) { message("No system installer available."); }
             return;
         }
-        if (request == OPEN_BACKUP || request == SAVE_BACKUP) {
-            byte[] bytes = pendingBackup;
+        if (request == OPEN_BACKUP) {
+            if (result == RESULT_OK && data != null && data.getData() != null) readBackup(data.getData());
+            return;
+        }
+        if (request == SAVE_BACKUP) {
+            PendingExport pending = pendingBackup;
             pendingBackup = null;
-            String recovery = pendingRecovery;
-            pendingRecovery = null;
             if (result == RESULT_OK && data != null && data.getData() != null) {
-                if (request == OPEN_BACKUP) new Transfer(new char[0], data.getData()).prepare();
-                else if (bytes != null) writeBackup(data.getData(), bytes, recovery);
+                if (pending != null) writeBackup(data.getData(), pending);
                 else message("Backup interrupted. Export again.");
             }
             return;
@@ -653,6 +810,10 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                 } finally { Arrays.fill(buffer, (byte) 0); }
             }, "certificate-reader").start();
             return;
+        }
+        if (request == 11) {
+            if (!configExportPending) return;
+            configExportPending = false;
         }
         if ((request != 10 && request != 11 && request != 15) || result != RESULT_OK || data == null || data.getData() == null) return;
         new Thread(() -> {
@@ -727,7 +888,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     private void archivedConfig() {
         String blob = settings.getString(Backup.MANUAL, null);
         if (blob == null) { message("Import a desktop backup with manual config files first."); return; }
-        Vault.authenticate(this, Backup.MANUAL, Base64.getDecoder().decode(blob), false, bytes -> {
+        Credentials.use(this, Backup.MANUAL, Base64.getDecoder().decode(blob), false, bytes -> {
             new Thread(() -> {
                 try {
                     JSONObject archive = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
@@ -744,16 +905,47 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         }, this::message);
     }
 
-    private void choosePreference(boolean appearance) {
-        String[] options = appearance ? new String[]{"Dark", "Light", "System"}
-            : new String[]{"Small · 11", "Default · 13", "Large · 15", "Extra large · 17"};
-        String key = appearance ? "theme" : "font";
-        new AlertDialog.Builder(this).setTitle(appearance ? "Appearance" : "Terminal font size")
-            .setSingleChoiceItems(options, settings.getInt(key, appearance ? 2 : 1), (dialog, index) -> {
-                settings.edit().putInt(key, index).apply();
+    private void chooseAppearance() {
+        new AlertDialog.Builder(this).setTitle("Appearance")
+            .setSingleChoiceItems(new String[]{"Dark", "Light", "System"}, settings.getInt("theme", 2), (dialog, index) -> {
+                settings.edit().putInt("theme", index).apply();
                 dialog.dismiss();
-                if (appearance) recreate(); else refreshDashboard();
+                recreate();
             }).show();
+    }
+
+    private void chooseFont() {
+        LinearLayout form = column();
+        pad(form, 20, 8);
+        TextView preview = label("", TerminalWebView.DEFAULT_FONT, WHITE);
+        preview.setTypeface(Typeface.MONOSPACE);
+        preview.setGravity(Gravity.CENTER);
+        preview.setMinHeight(dp(64));
+        form.addView(preview);
+        SeekBar slider = new SeekBar(this);
+        slider.setMin(TerminalWebView.MIN_FONT);
+        slider.setMax(TerminalWebView.MAX_FONT);
+        slider.setKeyProgressIncrement(1);
+        slider.setContentDescription("Terminal font size");
+        slider.setProgress(TerminalWebView.fontSize(settings));
+        SeekBar.OnSeekBarChangeListener listener = new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar bar, int size, boolean fromUser) {
+                preview.setText("Aa  " + size + " px");
+                preview.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, size);
+            }
+            public void onStartTrackingTouch(SeekBar bar) {}
+            public void onStopTrackingTouch(SeekBar bar) {}
+        };
+        slider.setOnSeekBarChangeListener(listener);
+        listener.onProgressChanged(slider, slider.getProgress(), false);
+        form.addView(slider);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Terminal font size").setView(form)
+            .setNeutralButton("Default", null).setNegativeButton("Cancel", null)
+            .setPositiveButton("Save", (d,w) -> {
+                settings.edit().putInt(TerminalWebView.FONT_KEY, slider.getProgress()).apply();
+                refreshDashboard();
+            }).show();
+        dialog.getButton(-3).setOnClickListener(v -> slider.setProgress(TerminalWebView.DEFAULT_FONT));
     }
 
     private static final String[] TERMINALS = {"xterm-256color", "xterm", "linux", "vt100"};
@@ -823,7 +1015,10 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
 
     private void home() {
         closeView();
-        if (root.getParent() != null) ((ViewGroup) root.getParent()).removeView(root);
+        if (root.getParent() != null) {
+            ((ViewGroup) root.getParent()).removeView(root);
+            setTerminalBars(false);
+        }
         if (dashboard != null) {
             dashboard.setVisibility(View.VISIBLE);
             refreshDashboard();
@@ -839,7 +1034,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
 
     // Never serialize stored account records. Only attach terminal thumbnails with explicit opt-in.
     JSONObject snapshot() throws JSONException {
-        JSONArray accounts = new JSONArray(), sessions = new JSONArray();
+        JSONArray accounts = new JSONArray(), sessions = new JSONArray(), pinned = new JSONArray();
         Map<String, String> labels = new HashMap<>();
         for (String id : hosts.getAll().keySet()) {
             try {
@@ -852,6 +1047,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             try {
                 JSONObject h = new JSONObject(hosts.getString(id, ""));
                 if (!id.equals(identity(h))) continue;
+                if (settings.getBoolean("pin:" + id, false)) pinned.put(id);
                 if (h.has("group")) groups.put(id, h.getString("group"));
                 JSONObject profile = new JSONObject().put("alias", h.optString("name", id))
                     .put("hostname", h.getString("host")).put("user", h.getString("user"))
@@ -873,15 +1069,17 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         if (service != null) {
             for (ShellService.Tab tab : service.tabs)
                 sessions.put(new JSONObject().put("id", tab.id).put("address", tab.address)
+                    .put("number", tab.number)
                     .put("preview", settings.getBoolean("previews", false) ? tab.preview : null).put("status", tab.status));
         }
-        return new JSONObject().put("accounts", accounts).put("sessions", sessions)
+        return new JSONObject().put("accounts", accounts).put("sessions", sessions).put("pinned", pinned)
+            .put("retry", service != null && service.retry != null ? service.retry.id : null)
             .put("update", update.snapshot()).put("appearance", settings.getInt("theme", 2))
             .put("recent", ShellService.recent(this))
             .put("terminal_type", TERMINALS[settings.getInt("term", 0)])
             .put("buffer", Integer.parseInt(BUFFERS[settings.getInt("buffer", 2)]))
             .put("groups", groups).put("previews", settings.getBoolean("previews", false))
-            .put("shortcuts", shortcuts().size()).put("font", settings.getInt("font", 1))
+            .put("shortcuts", shortcuts().size()).put("font", TerminalWebView.fontSize(settings))
             .put("defaults", keepalive(new JSONObject())).put("theme", light ? "light" : "dark")
             .put("ready", service != null).put("status", service == null ? null : service.status);
     }
@@ -889,10 +1087,13 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     void perform(String action, String id) throws JSONException {
         if (service == null || service.active()) throw new IllegalStateException();
         if (keyRequest != null) { message("Finish key selection first."); return; }
-        if (backupBusy) { message("Backup in progress. Please wait."); return; }
+        if (backupBusy || pendingBackup != null) { message("Backup in progress. Please wait."); return; }
         switch (action) {
             case "manage_keys": manageKeys(); return;
-            case "backup_import": openDocument(OPEN_BACKUP); return;
+            case "backup_import":
+                try { openDocument(OPEN_BACKUP); }
+                catch (ActivityNotFoundException | SecurityException e) { message("No file picker available."); }
+                return;
             case "backup_export": exportBackup(); return;
             case "check_update": update.check(); return;
             case "download_update": update.download(); return;
@@ -909,26 +1110,64 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             case "buffer": terminalSetting("buffer", "Terminal scrollback lines", BUFFERS, 2); return;
             case "shortcuts": editShortcuts(); return;
             case "previews": togglePreviews(); return;
-            case "appearance": choosePreference(true); return;
-            case "font": choosePreference(false); return;
+            case "appearance": chooseAppearance(); return;
+            case "font": chooseFont(); return;
             case "keepalive": preferences(); return;
+            case "set_keepalive":
+                if (!"on".equals(id) && !"off".equals(id)) throw new IllegalArgumentException();
+                settings.edit().putBoolean("enabled", "on".equals(id)).apply();
+                refreshDashboard();
+                return;
             case "config_import": openDocument(10); return;
             case "config_folder": startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), 15); return;
             case "config_archive": archivedConfig(); return;
             case "config_export":
-                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain").putExtra(Intent.EXTRA_TITLE, "ssh_config"), 11);
+                if (configExportPending) return;
+                configExportPending = true;
+                Vault.verify(this, "Export SSH config", () -> {
+                    try {
+                        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain").putExtra(Intent.EXTRA_TITLE, "ssh_config"), 11);
+                    } catch (ActivityNotFoundException | SecurityException unavailable) {
+                        configExportPending = false;
+                        message("No file picker available.");
+                    }
+                }, error -> { configExportPending = false; message(error); });
                 return;
-            case "session":
-                for (ShellService.Tab tab : service.tabs) {
-                    if (tab.id.equals(id)) { service.select(tab); return; }
+            case "reconnect": {
+                ShellService.Retry retry = service.retry;
+                if (retry == null || !retry.id.equals(id)) { refreshDashboard(); return; }
+                if (retry.saved) {
+                    String record = hosts.getString(retry.account, null);
+                    if (record == null) { message("Host no longer saved"); return; }
+                    JSONObject saved = new JSONObject(record);
+                    if (!identity(saved).equals(retry.account)) throw new IllegalArgumentException();
+                    login(saved);
+                } else {
+                    JSONObject temporary = new JSONObject().put("host", retry.host).put("user", retry.user)
+                        .put("port", retry.port).put("jump", retry.route);
+                    if (hosts.contains(identity(temporary))) { message("Use the new saved host to connect"); return; }
+                    login(temporary);
                 }
-                throw new IllegalArgumentException();
+                return;
+            }
+            case "session":
+            case "confirm_disconnect":
+                for (ShellService.Tab tab : service.tabs) {
+                    if (!tab.id.equals(id)) continue;
+                    if (action.equals("session")) service.select(tab);
+                    else confirmClose(tab);
+                    return;
+                }
+                refreshDashboard();
+                return;
         }
         JSONObject h = new JSONObject(hosts.getString(id, ""));
         if (!id.equals(identity(h))) throw new IllegalArgumentException();
         switch (action) {
+            case "pin": settings.edit().putBoolean("pin:" + id, true).apply(); refreshDashboard(); break;
+            case "unpin": settings.edit().remove("pin:" + id).apply(); refreshDashboard(); break;
             case "edit": edit(id, h); break;
             case "confirm_delete": confirmDelete(id); break;
             case "connect": login(h); break;
@@ -951,16 +1190,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             case "key": chooseKey(new KeyRequest(h, null, null, false)); break;
             case "reveal":
                 if (!h.has("secret")) throw new IllegalArgumentException();
-                unlock(h, bytes -> {
-                    TextView text = label(new String(bytes, StandardCharsets.UTF_8), 18, WHITE);
-                    Arrays.fill(bytes, (byte) 0);
-                    pad(text, 24, 16);
-                    AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Saved password")
-                        .setView(text).setPositiveButton("Close", null).create();
-                    dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-                    dialog.show();
-                    text.postDelayed(() -> { text.setText(""); dialog.dismiss(); }, 15000);
-                });
+                revealPassword(h);
                 break;
             default: throw new IllegalArgumentException();
         }
@@ -1019,7 +1249,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             .setMessage("Delete " + id + " and its saved password?")
             .setNegativeButton("Cancel", null).setPositiveButton("Delete", (a, b) -> {
                 hosts.edit().remove(id).apply();
-                settings.edit().remove("paused:" + id).apply();
+                settings.edit().remove("paused:" + id).remove("pin:" + id).apply();
                 home();
             }).show();
     }
@@ -1134,7 +1364,6 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             .setView(scroll).setNegativeButton("Cancel", null).setPositiveButton("Save", null);
         if (id != null) builder.setNeutralButton("Delete", (d, w) -> confirmDelete(id));
         AlertDialog dialog = builder.create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
         dialog.getButton(-1).setOnClickListener(v -> {
             try {
@@ -1199,13 +1428,15 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                     SharedPreferences.Editor editor = hosts.edit();
                     if (id != null) editor.remove(id);
                     editor.putString(key, h.toString()).apply();
+                    if (id != null && !key.equals(id) && settings.getBoolean("pin:" + id, false))
+                        settings.edit().remove("pin:" + id).putBoolean("pin:" + key, true).apply();
                     if (clear.isChecked() || password.length() > 0 || !key.equals(id))
                         settings.edit().remove("paused:" + key).remove("paused:" + id).apply();
                     dialog.dismiss();
                     home();
                 };
                 if (password.length() > 0 && !clear.isChecked()) {
-                    Vault.authenticate(this, key, password.getText().toString().getBytes(StandardCharsets.UTF_8),
+                    Credentials.use(this, key, password.getText().toString().getBytes(StandardCharsets.UTF_8),
                         true, blob -> {
                             try { h.put("secret", Base64.getEncoder().encodeToString(blob)); save.run(); }
                             catch (JSONException e) { message("Could not save account"); }
@@ -1221,8 +1452,79 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         });
     }
 
+    private void revealPassword(JSONObject host) {
+        if (revealing || passwordDialog != null) return;
+        String id = identity(host);
+        String name = host.optString("name", "");
+        byte[] blob;
+        try { blob = Base64.getDecoder().decode(host.optString("secret")); }
+        catch (IllegalArgumentException invalid) { message("Invalid saved password."); return; }
+        revealing = true;
+        String title = "View password for " + (name.isEmpty() ? id : name);
+        Consumer<String> failed = reason -> {
+            revealing = false;
+            if (!isDestroyed() && !isFinishing()) message(reason);
+        };
+        Consumer<byte[]> show = bytes -> {
+            revealing = false;
+            try {
+                if (resumed && !isDestroyed() && !isFinishing() &&
+                        host.toString().equals(hosts.getString(id, null)))
+                    showPassword(name, id, new String(bytes, StandardCharsets.UTF_8));
+            } finally { Arrays.fill(bytes, (byte) 0); }
+        };
+        if (!Credentials.current(blob) && !Credentials.wrapped(blob)) {
+            Vault.unlockOld(this, id, blob, title, show, failed);
+        } else {
+            Credentials.verified(this, title, Credentials.wrapped(blob),
+                session -> session.apply(this, id, blob, false, show, failed), failed);
+        }
+    }
+
+    private void showPassword(String name, String id, String password) {
+        LinearLayout form = column();
+        pad(form, 20, 12);
+        form.addView(label(id, 14, MUTED));
+        TextView value = label(password, 18, WHITE);
+        value.setTypeface(Typeface.MONOSPACE);
+        value.setSaveEnabled(false);
+        value.setTextIsSelectable(true);
+        form.addView(value);
+        TextView timer = label("", 13, MUTED);
+        form.addView(timer);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(name.isEmpty() ? "Saved Password" : name + " · Saved Password")
+            .setView(form).setNeutralButton("Copy", null).setPositiveButton("Hide now", null).create();
+        passwordDialog = dialog;
+        Handler handler = new Handler(Looper.getMainLooper());
+        long until = SystemClock.elapsedRealtime() + 30000;
+        Runnable tick = new Runnable() {
+            public void run() {
+                long remaining = until - SystemClock.elapsedRealtime();
+                if (remaining <= 0) { dialog.dismiss(); return; }
+                timer.setText("Verified · Auto-hiding in " + ((remaining + 999) / 1000) + "s");
+                handler.postDelayed(this, Math.min(1000, remaining));
+            }
+        };
+        dialog.setOnDismissListener(d -> {
+            handler.removeCallbacks(tick);
+            value.setText("");
+            passwordDialog = null;
+        });
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            ClipData clip = ClipData.newPlainText("SSH password", value.getText().toString());
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(extras);
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            if (Build.VERSION.SDK_INT < 33) message("Password copied");
+        });
+        tick.run();
+    }
+
     private void unlock(JSONObject h, Consumer<byte[]> action) {
-        Vault.authenticate(this, identity(h), Base64.getDecoder().decode(h.optString("secret")),
+        Credentials.use(this, identity(h), Base64.getDecoder().decode(h.optString("secret")),
             false, action, this::message);
     }
     private Connection.Login credentials(JSONObject h, byte[] password, byte[] key) {
@@ -1244,6 +1546,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     }
 
     private void startLogin(JSONObject h, Connection.Login target, String encrypted, boolean saved) {
+        target.route = h.optString("jump", null);
         if (isDestroyed() || service == null || service.active()) { target.clear(); return; }
         try {
             List<JSONObject> hops = new Profiles(hosts.getAll()).route(h);
@@ -1270,7 +1573,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         keyRequest = request;
         if (gateway.has("key")) { savedKey(request); return; }
         if (gateway.has("secret") && !settings.getBoolean("paused:" + via, false)) {
-            Vault.authenticate(this, via, Base64.getDecoder().decode(gateway.optString("secret")), false,
+            Credentials.use(this, via, Base64.getDecoder().decode(gateway.optString("secret")), false,
                 bytes -> {
                     Connection.Login login = credentials(gateway, bytes, null);
                     login.savedGatewayPassword = true;
@@ -1329,7 +1632,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         String id = request.host.optString("key");
         String blob = settings.getString(id, null);
         if (blob == null || !id.startsWith(SshKeys.PREFIX)) { cancelKey(); message("Restore the missing SSH key or edit this host."); return; }
-        Vault.authenticate(this, id, Base64.getDecoder().decode(blob), false,
+        Credentials.use(this, id, Base64.getDecoder().decode(blob), false,
             key -> inspectKey(request, key, false), error -> { cancelKey(); message(error); });
     }
 
@@ -1375,7 +1678,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         boolean password = key == null;
         EditText pw = field(form, password ? "Password or blank for interactive login" : "Key passphrase (if encrypted)", "", SECRET);
         CheckBox save = new CheckBox(this);
-        save.setText("Save this private key with device lock");
+        save.setText("Save this private key on this phone");
         if (!password && !h.has("key")) form.addView(save);
         Runnable cancel = () -> { if (key != null) Arrays.fill(key, (byte) 0); cancelKey(); };
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(identity(h)).setView(form)
@@ -1386,7 +1689,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                 if (!save.isChecked()) { useKey(request, key, pass); return; }
                 try {
                     String id = SshKeys.identify(key);
-                    Vault.authenticate(this, id, key.clone(), true, blob -> {
+                    Credentials.use(this, id, key.clone(), true, blob -> {
                         try {
                             if (keyRequest != request || !h.toString().equals(hosts.getString(identity(h), null))) throw new JSONException("Changed");
                             String path = h.optString("identity_file", "~/.ssh/id_mobile");
@@ -1399,7 +1702,6 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                     }, error -> { Arrays.fill(pass, (byte) 0); cancel.run(); message(error); });
                 } catch (JSONException error) { Arrays.fill(pass, (byte) 0); cancel.run(); message("Choose an OpenSSH or PEM key."); }
             }).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
     }
 
@@ -1442,7 +1744,6 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         if (hosts.contains(key)) form.addView(remember);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(key).setView(form)
             .setNegativeButton("Cancel", null).setPositiveButton("Connect", null).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
         dialog.getButton(-1).setOnClickListener(v -> {
             if (pw.length() == 0) { pw.setError("Enter a password"); return; }
@@ -1451,7 +1752,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
             dialog.dismiss();
             if (!remember.isChecked()) { connect(h, password, null, false); return; }
             // Only the encrypted candidate crosses into the login result handler.
-            Vault.authenticate(this, key, password.clone(), true,
+            Credentials.use(this, key, password.clone(), true,
                 blob -> connect(h, password, Base64.getEncoder().encodeToString(blob), false),
                 error -> { Arrays.fill(password, (byte) 0); message(error); });
         });
@@ -1461,7 +1762,7 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
         if (!service.active()) { home(); return; }
         ShellService.Tab tab = service.selected;
         if (displayed != tab) showTerminal(tab);
-        state.setText(tab.address + "\n" + tab.status);
+        controls.update(tab, service.tabs, this::terminalName, service::select);
         if (tab.challenge != null && trust == null) {
             ShellService.Challenge challenge = tab.challenge;
             LinearLayout form = column();
@@ -1489,7 +1790,6 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                     tab.challenge = null;
                     challenge.response.complete(answers);
                 }).create();
-            trust.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
             trust.show();
         }
         if (tab.pending != null && trust == null) {
@@ -1502,56 +1802,55 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
     }
 
     @Override public void data(byte[] bytes) {
-        if (terminal != null && loaded)
+        if (terminal != null && loaded) {
             terminal.evaluateJavascript("receive('" + Base64.getEncoder().encodeToString(bytes) + "')", null);
+            rendered = displayed.received;
+        }
     }
+
+    private void restoreTerminal() {
+        terminal.evaluateJavascript("restore('" + Base64.getEncoder().encodeToString(displayed.snapshot()) + "')", null);
+        rendered = displayed.received;
+    }
+    private String terminalName(ShellService.Tab tab) {
+        String address = tab.address;
+        String suffix = tab.number > 0 ? " #" + tab.number : "";
+        try {
+            String name = new JSONObject(hosts.getString(address, "{}")).optString("name").trim();
+            if (!name.isEmpty()) return name + suffix;
+        } catch (JSONException ignored) {}
+        return address + suffix;
+    }
+
     private void showTerminal(ShellService.Tab tab) {
         closeView();
         displayed = tab;
         attachTerminal();
-        LinearLayout bar = row();
-        pad(bar, 8, 4);
-        state = label("", 14, ACCENT);
-        state.setMaxLines(3);
-        state.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        grow(bar, button("Hosts", () -> {
+        TerminalWebView web = new TerminalWebView(this, settings);
+        int startFont = web.fontSize();
+        terminal = web;
+        TerminalActions actions = new TerminalActions(this, web);
+        terminalActions = actions;
+        controls = new TerminalControls(root, () -> {
             service.select(null);
             if (dashboard != null) dashboard.evaluateJavascript("window.dispatchEvent(new Event('keeper-hosts'))", null);
-        }));
-        root.addView(state);
-        if (service.tabs.size() > 1) {
-            HorizontalScrollView tabs = new HorizontalScrollView(this);
-            LinearLayout strip = row();
-            tabs.addView(strip);
-            for (ShellService.Tab other : service.tabs) {
-                Button choice = button(other.address, () -> service.select(other));
-                choice.setEnabled(other != tab);
-                if (other == tab) {
-                    choice.setTextColor(WHITE);
-                    choice.post(() -> tabs.scrollTo(choice.getLeft(), 0));
-                }
-                strip.addView(choice);
-            }
-            root.addView(tabs);
-        }
-        grow(bar, button("Files", () -> {
+        }, () -> {
             if (!tab.ready) { message("Wait for the connection to finish"); return; }
             browser = new FileBrowser(this, tab);
             browser.browse(null);
-        }));
-        grow(bar, button("Disconnect", this::confirmClose));
-        root.addView(bar);
-        WebView web = new WebView(this);
-        terminal = web;
-        web.setBackgroundColor(BG);
-        web.getSettings().setJavaScriptEnabled(true);
-        web.getSettings().setAllowFileAccess(false);
-        web.getSettings().setAllowContentAccess(false);
-        web.getSettings().setBlockNetworkLoads(true);
+        }, () -> new PortDialog(this, tab).show(), () -> confirmClose(tab), () -> toggleKeyboard(web));
+        root.requestApplyInsets();
+        web.setBackgroundColor(Color.BLACK);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest r) { return true; }
         });
         web.addJavascriptInterface(new Object() {
+            @JavascriptInterface public void selection(String text) {
+                runOnUiThread(() -> { if (web == terminal) actions.selection(text); });
+            }
+            @JavascriptInterface public void reviewPaste(String text) {
+                runOnUiThread(() -> { if (web == terminal) actions.reviewPaste(text); });
+            }
             @JavascriptInterface public void send(String text) {
                 runOnUiThread(() -> { if (web == terminal) tab.send(text.getBytes(StandardCharsets.UTF_8)); });
             }
@@ -1562,33 +1861,43 @@ public final class MainActivity extends TauriActivity implements ShellService.Li
                 runOnUiThread(() -> {
                     if (web != terminal) return;
                     loaded = true;
-                    web.evaluateJavascript("restore('" + Base64.getEncoder().encodeToString(tab.snapshot()) + "')", null);
+                    // A font change may have preceded terminal.js.
+                    if (web.fontSize() != startFont) web.showFont();
+                    rendered = -1;
+                    if (started) restoreTerminal();
                 });
             }
         }, "Keeper");
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
-        web.loadUrl("file:///android_asset/terminal.html?size=" + (11 + 2 * settings.getInt("font", 1))
-            + "&theme=" + (light ? "light" : "dark") + "&buffer=" + BUFFERS[settings.getInt("buffer", 2)]);
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        LinearLayout keys = row();
-        scroll.addView(keys);
-        keys.addView(button("Ports", () -> new PortDialog(this, tab).show()));
-        keys.addView(button("Keyboard", () -> {
-            web.requestFocus();
-            web.evaluateJavascript("keyboard()", v -> getSystemService(InputMethodManager.class)
-                .showSoftInput(web, InputMethodManager.SHOW_IMPLICIT));
-        }));
+        web.loadUrl("file:///android_asset/terminal.html?size=" + startFont
+            + "&buffer=" + BUFFERS[settings.getInt("buffer", 2)]);
         Set<String> enabled = shortcuts();
         for (int i = 0; i < SHORTCUTS.length; i++) {
             if (!enabled.contains(SHORTCUTS[i])) continue;
             byte[] sequence = SEQUENCES[i].getBytes(StandardCharsets.UTF_8);
-            keys.addView(button(SHORTCUTS[i], () -> tab.send(sequence)));
+            controls.shortcut(SHORTCUTS[i], () -> tab.send(sequence));
         }
-        root.addView(scroll);
+        controls.shortcut("A−", () -> web.stepFont(-1));
+        controls.shortcut("A+", () -> web.stepFont(1));
+        controls.footer(actions::commands);
     }
-    private void confirmClose() {
-        ShellService.Tab tab = displayed;
-        new AlertDialog.Builder(this).setMessage("Disconnect " + tab.address + "?").setNegativeButton("Cancel", null)
+
+    private void toggleKeyboard(WebView web) {
+        InputMethodManager ime = getSystemService(InputMethodManager.class);
+        WindowInsets insets = web.getRootWindowInsets();
+        if (insets != null && insets.isVisible(WindowInsets.Type.ime())) {
+            ime.hideSoftInputFromWindow(web.getWindowToken(), 0);
+        } else {
+            web.requestFocus();
+            web.evaluateJavascript("keyboard()", v -> {
+                if (web == terminal) ime.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+            });
+        }
+    }
+
+    private void confirmClose(ShellService.Tab tab) {
+        String name = terminalName(tab);
+        new AlertDialog.Builder(this).setMessage("Disconnect " + name + "?" + (name.equals(tab.address) ? "" : "\n" + tab.address)).setNegativeButton("Cancel", null)
             .setPositiveButton("Disconnect", (d, w) -> tab.disconnect()).show();
     }
     @Override public void onBackPressed() {

@@ -134,7 +134,6 @@ jobs:
             COPYFILE_DISABLE=1 tar -czf "release-assets/ssh-keeper-gui-${LABEL}.app.tar.gz" \
               -C "$BUNDLE/macos" "SSH Keeper.app"
             cp "$BUNDLE"/dmg/*.dmg "release-assets/ssh-keeper-gui-${LABEL}.dmg"
-            hdiutil verify "release-assets/ssh-keeper-gui-${LABEL}.dmg"
           else
             cp target/release/ssh-keeper "release-assets/ssh-keeper-cli-${LABEL}"
             # linuxdeploy also leaves its own *.AppImage tools in this directory.
@@ -147,6 +146,25 @@ jobs:
             cp "$BUNDLE/deb/SSH Keeper_${VERSION}_${ARCH}.deb" "release-assets/ssh-keeper-gui-${LABEL}.deb"
           fi
           ls -lh release-assets/
+
+      - name: Verify macOS app signatures in the DMG and update archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="release-assets/ssh-keeper-gui-${{ matrix.label }}"
+          work=$(mktemp -d "$RUNNER_TEMP/keeper-signature.XXXXXX")
+          mkdir "$work/dmg"
+          hdiutil verify "$asset.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$work/dmg" "$asset.dmg"
+          trap 'hdiutil detach "$work/dmg"' EXIT
+          tar -xzf "$asset.app.tar.gz" -C "$work"
+          for app in "$work/dmg/SSH Keeper.app" "$work/SSH Keeper.app"; do
+            # A linker signature on the executable alone does not seal the bundle.
+            test -s "$app/Contents/_CodeSignature/CodeResources"
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/ssh-keeper-proxy"
+            codesign --verify --deep --strict --verbose=2 "$app"
+          done
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

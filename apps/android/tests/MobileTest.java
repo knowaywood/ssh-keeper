@@ -23,6 +23,7 @@ import static org.robolectric.Shadows.shadowOf;
 @Config(sdk = 35, manifest = Config.NONE)
 public class MobileTest {
     MainActivity activity;
+    org.robolectric.android.controller.ActivityController<MainActivity> controller;
     ShellService service;
     SharedPreferences accounts;
 
@@ -32,7 +33,8 @@ public class MobileTest {
         service = Robolectric.buildService(ShellService.class).create().get();
         shadowOf(app).setComponentNameAndServiceForBindService(
             new ComponentName(app, ShellService.class), service.onBind(new Intent()));
-        activity = Robolectric.buildActivity(MainActivity.class).setup().get();
+        controller = Robolectric.buildActivity(MainActivity.class).setup();
+        activity = controller.get();
         idle();
     }
     static void idle() { shadowOf(Looper.getMainLooper()).idle(); }
@@ -55,6 +57,9 @@ public class MobileTest {
     void click(String title) {
         for (Button b : views(root(), Button.class)) {
             if (b.getText().toString().equals(title)) { b.performClick(); idle(); return; }
+        }
+        for (ImageButton b : views(root(), ImageButton.class)) {
+            if (title.equals(b.getContentDescription())) { b.performClick(); idle(); return; }
         }
         fail("Missing button " + title);
     }
@@ -80,7 +85,13 @@ public class MobileTest {
             .put("digest", "sha256:" + "a".repeat(64)).put("size", 1234);
         JSONObject data = new JSONObject().put("tag_name", "v0.1.15")
             .put("assets", new org.json.JSONArray().put(file));
-        AppUpdate.Release release = AppUpdate.Release.fromApi(data);
+        AppUpdate.Release release = AppUpdate.Release.fromApi(data, false);
+        assertNull(AppUpdate.Release.fromApi(data, true));
+        JSONObject emulator = new JSONObject(file.toString())
+            .put("name", "ssh-keeper-android-x86_64.apk").put("size", 4321);
+        data.getJSONArray("assets").put(emulator);
+        assertEquals(4321, AppUpdate.Release.fromApi(data, true).size);
+        assertEquals(1234, AppUpdate.Release.fromApi(data, false).size);
         assertTrue(release.newer("0.1.9"));
         AppUpdate.Release manifest = new AppUpdate.Release("0.1.15", file);
         assertEquals(release.size, manifest.size);
@@ -90,12 +101,12 @@ public class MobileTest {
         assertFalse(release.newer("0.2.0"));
         assertTrue(release.newer("0.1.15-beta"));
         data.put("prerelease", true);
-        assertThrows(IOException.class, () -> AppUpdate.Release.fromApi(data));
+        assertThrows(IOException.class, () -> AppUpdate.Release.fromApi(data, false));
         data.put("prerelease", false);
         file.put("name", "other.apk");
-        assertThrows(IOException.class, () -> AppUpdate.Release.fromApi(data));
+        assertThrows(IOException.class, () -> AppUpdate.Release.fromApi(data, false));
         file.put("name", "ssh-keeper-android.apk").put("digest", "invalid");
-        assertThrows(IOException.class, () -> AppUpdate.Release.fromApi(data));
+        assertThrows(IOException.class, () -> AppUpdate.Release.fromApi(data, false));
         assertEquals("idle", activity.snapshot().getJSONObject("update").getString("phase"));
         while (shadowOf(activity).getNextStartedActivity() != null) { /* Drain startup permissions. */ }
         action("install_update", "");
@@ -157,6 +168,25 @@ public class MobileTest {
         action("key", "alice@192.0.2.10:22");
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, shadowOf(activity).getNextStartedActivity().getAction());
     }
+    @Test public void quickKeepalivePreservesOverrides() throws Exception {
+        JSONObject host = new JSONObject().put("host", "example.org").put("port", 22)
+            .put("user", "user").put("interval", 20).put("misses", 10);
+        accounts.edit().putString(Profiles.id(host), host.toString()).apply();
+        activity.getSharedPreferences("settings", 0).edit().putInt("interval", 90).putInt("misses", 5).apply();
+        action("set_keepalive", "off");
+        assertFalse(activity.snapshot().getJSONObject("defaults").getBoolean("enabled"));
+        JSONObject custom = activity.snapshot().getJSONArray("accounts").getJSONObject(0)
+            .getJSONObject("profile").getJSONObject("keepalive");
+        assertTrue(custom.getBoolean("enabled"));
+        assertEquals(20, custom.getInt("server_alive_interval"));
+        action("set_keepalive", "on");
+        JSONObject defaults = activity.snapshot().getJSONObject("defaults");
+        assertTrue(defaults.getBoolean("enabled"));
+        assertEquals(90, defaults.getInt("server_alive_interval"));
+        assertEquals(5, defaults.getInt("server_alive_count_max"));
+        assertThrows(IllegalArgumentException.class, () -> activity.perform("set_keepalive", "invalid"));
+    }
+
     @Test public void keepaliveAndFilePicker() {
         action("keepalive", "");
         AlertDialog d = dialog();
@@ -202,12 +232,128 @@ public class MobileTest {
         assertEquals("light", reopened.snapshot().getString("theme"));
     }
 
-    @Test public void terminalFontSetting() {
+    @Test public void terminalFontSetting() throws Exception {
+        SharedPreferences prefs = activity.getSharedPreferences("settings", 0);
+        assertEquals(12, activity.snapshot().getInt("font"));
+        prefs.edit().putInt("font", 1).apply();
+        assertEquals(13, activity.snapshot().getInt("font"));
+        prefs.edit().putInt("font", 2).apply();
         action("font", "");
-        ListView fonts = dialog().getListView();
-        fonts.performItemClick(fonts.getChildAt(2), 2, 2);
+        SeekBar slider = views(dialog().getWindow().getDecorView(), SeekBar.class).get(0);
+        assertEquals(4, slider.getMin());
+        assertEquals(40, slider.getMax());
+        assertEquals(1, slider.getKeyProgressIncrement());
+        assertEquals(15, slider.getProgress());
+        slider.setProgress(23);
+        dialog().getButton(-1).performClick();
         idle();
-        assertEquals(2, activity.getSharedPreferences("settings", 0).getInt("font", -1));
+        assertEquals(23, activity.snapshot().getInt("font"));
+        action("font", "");
+        slider = views(dialog().getWindow().getDecorView(), SeekBar.class).get(0);
+        dialog().getButton(-3).performClick();
+        assertEquals(12, slider.getProgress());
+        dialog().getButton(-2).performClick();
+        idle();
+        assertEquals(23, activity.snapshot().getInt("font"));
+    }
+
+    @Test public void darkTerminalSharesOneSizeAcrossHostsOnLightDashboard() throws Exception {
+        SharedPreferences prefs = activity.getSharedPreferences("settings", 0);
+        prefs.edit().putInt("theme", 1).putString("terminalStyle", new JSONObject().put("size", 19).toString())
+            .putString("terminalStyle:alice", new JSONObject().put("size", 24).toString()).apply();
+        controller.recreate();
+        activity = controller.get();
+        idle();
+        assertEquals(19, activity.snapshot().getInt("font"));
+        ShellService.Tab tab = service.new Tab();
+        tab.address = "alice";
+        service.tabs.add(tab);
+        service.select(tab);
+        View content = activity.findViewById(android.R.id.content);
+        assertEquals(TerminalControls.PANEL, ((android.graphics.drawable.ColorDrawable) content.getBackground()).getColor());
+        android.webkit.WebView web = views(root(), android.webkit.WebView.class).get(0);
+        assertTrue(shadowOf(web).getLastLoadedUrl().contains("size=19&"));
+        click("A+");
+        ShellService.Tab other = service.new Tab();
+        other.address = "bob";
+        service.tabs.add(other);
+        service.select(other);
+        web = views(root(), android.webkit.WebView.class).get(0);
+        assertTrue(shadowOf(web).getLastLoadedUrl().contains("size=20&"));
+        activity.onBackPressed();
+        assertEquals("light", activity.snapshot().getString("theme"));
+        assertEquals(0xfff4f6fb, ((android.graphics.drawable.ColorDrawable) content.getBackground()).getColor());
+    }
+
+    private static void touch(View view, int action, float... xs) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[xs.length];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[xs.length];
+        for (int i = 0; i < xs.length; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = xs[i];
+            coords[i].y = 100;
+            coords[i].pressure = 1;
+        }
+        MotionEvent event = MotionEvent.obtain(1, android.os.SystemClock.uptimeMillis(), action,
+            xs.length, props, coords, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try { view.dispatchTouchEvent(event); }
+        finally { event.recycle(); }
+    }
+
+    @Test public void pinchChangesTerminalFontAndSurvivesReopen() throws Exception {
+        ShellService.Tab tab = service.new Tab();
+        tab.address = "alice";
+        tab.status = "Connected";
+        service.tabs.add(tab);
+        service.select(tab);
+        android.webkit.WebView web = views(root(), android.webkit.WebView.class).get(0);
+        assertFalse(web.getSettings().supportZoom());
+        assertTrue(shadowOf(web).getLastLoadedUrl().contains("size=12&"));
+        assertEquals(4, web.getSettings().getMinimumFontSize());
+        assertEquals(4, web.getSettings().getMinimumLogicalFontSize());
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        touch(web, MotionEvent.ACTION_DOWN, 100);
+        touch(web, MotionEvent.ACTION_POINTER_DOWN | second, 100, 200);
+        touch(web, MotionEvent.ACTION_MOVE, 50, 250);
+        assertEquals("window.setTerminalFont?.(24)", shadowOf(web).getLastEvaluatedJavascript());
+        // Small movements across the rounding boundary should not flicker between sizes.
+        touch(web, MotionEvent.ACTION_MOVE, 50, 255);
+        assertEquals("window.setTerminalFont?.(24)", shadowOf(web).getLastEvaluatedJavascript());
+        touch(web, MotionEvent.ACTION_POINTER_UP | second, 50, 250);
+        touch(web, MotionEvent.ACTION_MOVE, 60);
+        touch(web, MotionEvent.ACTION_UP, 60);
+        assertEquals(24, activity.snapshot().getInt("font"));
+        click("A+");
+        assertEquals(25, activity.snapshot().getInt("font"));
+        click("A−");
+        assertTrue(views(root(), SeekBar.class).isEmpty());
+        assertEquals(24, activity.snapshot().getInt("font"));
+        activity.onBackPressed();
+        action("session", tab.id);
+        web = views(root(), android.webkit.WebView.class).get(0);
+        assertTrue(shadowOf(web).getLastLoadedUrl().contains("size=24&"));
+        touch(web, MotionEvent.ACTION_DOWN, 40);
+        touch(web, MotionEvent.ACTION_POINTER_DOWN | second, 40, 240);
+        touch(web, MotionEvent.ACTION_MOVE, 130, 150);
+        assertEquals("window.setTerminalFont?.(4)", shadowOf(web).getLastEvaluatedJavascript());
+        touch(web, MotionEvent.ACTION_CANCEL, 130, 150);
+        assertEquals(4, activity.snapshot().getInt("font"));
+        click("A−");
+        assertEquals(4, activity.snapshot().getInt("font"));
+        touch(web, MotionEvent.ACTION_DOWN, 110);
+        touch(web, MotionEvent.ACTION_POINTER_DOWN | second, 110, 140);
+        touch(web, MotionEvent.ACTION_MOVE, 10, 310);
+        assertEquals("window.setTerminalFont?.(40)", shadowOf(web).getLastEvaluatedJavascript());
+        touch(web, MotionEvent.ACTION_MOVE, 10, 280);
+        assertEquals("window.setTerminalFont?.(36)", shadowOf(web).getLastEvaluatedJavascript());
+        touch(web, MotionEvent.ACTION_POINTER_UP, 10, 280);
+        touch(web, MotionEvent.ACTION_UP, 280);
+        idle();
+        assertEquals(36, activity.snapshot().getInt("font"));
+        assertSame(tab, service.selected);
     }
 
     private void await(BooleanSupplier condition) throws Exception {
@@ -239,6 +385,189 @@ public class MobileTest {
             dialog().getButton(-1).performClick();
             await(() -> flags.getBoolean("paused:" + via.account(), false));
             assertFalse(flags.getBoolean("paused:" + target.account(), false));
+        } finally { server.destroy(); }
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void saveAndInsertCommandWithoutEnter() throws Exception {
+        int verifications = TestVault.operations;
+        android.webkit.WebView web = new android.webkit.WebView(activity);
+        TerminalActions actions = new TerminalActions(activity, web);
+        actions.commands();
+        AlertDialog edit = dialog();
+        String command = "echo 中文";
+        views(edit.getWindow().getDecorView(), EditText.class).get(0).setText(command);
+        edit.getButton(-1).performClick();
+        AlertDialog saved = nextDialog(edit);
+        saved.getButton(-2).performClick();
+        idle();
+        String encoded = activity.getSharedPreferences("terminal", 0).getString("terminal-commands-v1", "");
+        assertTrue(Credentials.current(Base64.getDecoder().decode(encoded)));
+        actions.commands();
+        ListView list = nextDialog(saved).getListView();
+        assertEquals(command, list.getItemAtPosition(0));
+        list.performItemClick(list.getChildAt(0), 0, 0);
+        idle();
+        assertEquals("insertText('" + Base64.getEncoder().encodeToString(command.getBytes(UTF_8)) + "')",
+            shadowOf(web).getLastEvaluatedJavascript());
+        assertEquals(verifications, TestVault.operations);
+        actions.close();
+    }
+
+    @Test public void terminalClipboard() {
+        android.webkit.WebView web = new android.webkit.WebView(activity);
+        TerminalActions actions = new TerminalActions(activity, web);
+        actions.selection("你好");
+        dialog().getButton(-3).performClick();
+        idle();
+        assertEquals("你好", activity.getSystemService(ClipboardManager.class).getPrimaryClip().getItemAt(0).getText());
+        actions.reviewPaste("pwd\r\n");
+        String first = shadowOf(web).getLastEvaluatedJavascript();
+        assertEquals("insertText('cHdk')", first);
+        actions.reviewPaste("pwd\nls");
+        dialog().getButton(-2).performClick();
+        idle();
+        actions.reviewPaste("\033[31m");
+        assertEquals(first, shadowOf(web).getLastEvaluatedJavascript());
+        actions.reviewPaste("pwd\nls");
+        dialog().getButton(-1).performClick();
+        idle();
+        assertEquals("insertText('cHdkCmxz')", shadowOf(web).getLastEvaluatedJavascript());
+        actions.close();
+        actions.reviewPaste("stale");
+        assertEquals("insertText('cHdkCmxz')", shadowOf(web).getLastEvaluatedJavascript());
+    }
+
+    @Test public void pinAndUnpin() throws Exception {
+        add("alice", "");
+        String id = "alice@192.0.2.10:22";
+        action("pin", id);
+        assertEquals(id, activity.snapshot().getJSONArray("pinned").getString(0));
+        action("unpin", id);
+        assertEquals(0, activity.snapshot().getJSONArray("pinned").length());
+    }
+
+    private String nextHeartbeat(BufferedReader lines) throws Exception {
+        await(() -> { try { return lines.ready(); } catch (IOException e) { return false; } });
+        return lines.readLine();
+    }
+
+    @Test public void switchAppsWithLiveShell() throws Exception {
+        Process server = new ProcessBuilder("python3", System.getProperty("ssh.fixture"))
+            .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (BufferedReader lines = new BufferedReader(new InputStreamReader(server.getInputStream()))) {
+            int port = Integer.parseInt(lines.readLine());
+            String fingerprint = lines.readLine();
+            service.connect(new Connection.Login("127.0.0.1", port, "alice", 60, 3,
+                "test-alice".getBytes(UTF_8), null), null, null, false);
+            ShellService.Tab tab = service.selected;
+            await(() -> tab.pending != null);
+            assertEquals(fingerprint, tab.pending);
+            dialog().getButton(-1).performClick();
+            await(() -> tab.ready && tab.snapshot().length > 0);
+            android.webkit.WebView web = views(root(), android.webkit.WebView.class).get(0);
+            Object bridge = shadowOf(web).getJavascriptInterface("Keeper");
+            bridge.getClass().getMethod("loaded").invoke(bridge);
+            idle();
+            String initial = shadowOf(web).getLastEvaluatedJavascript();
+            controller.pause().stop();
+            tab.send("while-away".getBytes(UTF_8));
+            await(() -> new String(tab.snapshot(), UTF_8).equals("alice$ while-away"));
+            assertEquals("Stopped UI received terminal output", initial, shadowOf(web).getLastEvaluatedJavascript());
+            assertEquals("heartbeat alice", nextHeartbeat(lines));
+            controller.restart().start().resume().visible();
+            idle();
+            assertSame(tab, service.selected);
+            assertSame(web, views(root(), android.webkit.WebView.class).get(0));
+            String missed = Base64.getEncoder().encodeToString("while-away".getBytes(UTF_8));
+            assertEquals("receive('" + missed + "')", shadowOf(web).getLastEvaluatedJavascript());
+            tab.send("!".getBytes(UTF_8));
+            await(() -> new String(tab.snapshot(), UTF_8).equals("alice$ while-away!"));
+            controller.recreate();
+            activity = controller.get();
+            idle();
+            assertSame(tab, service.selected);
+            assertTrue(tab.ready);
+            tab.send("again".getBytes(UTF_8));
+            await(() -> new String(tab.snapshot(), UTF_8).equals("alice$ while-away!again"));
+            tab.disconnect();
+        } finally { server.destroy(); }
+    }
+
+    @Test public void reconnectAfterBackgroundLoss() throws Exception {
+        Process server = new ProcessBuilder("python3", System.getProperty("ssh.fixture"))
+            .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (BufferedReader lines = new BufferedReader(new InputStreamReader(server.getInputStream()))) {
+            int port = Integer.parseInt(lines.readLine());
+            lines.readLine();
+            service.connect(new Connection.Login("127.0.0.1", port, "alice", 0, 3,
+                "test-alice".getBytes(UTF_8), null), null, null, false);
+            ShellService.Tab tab = service.selected;
+            await(() -> tab.pending != null);
+            dialog().getButton(-1).performClick();
+            await(() -> tab.ready);
+            activity.onBackPressed();
+            controller.pause().stop();
+            tab.send("background".getBytes(UTF_8));
+            await(() -> new String(tab.snapshot(), UTF_8).contains("background"));
+            assertFalse("Keepalive was disabled", lines.ready());
+            server.destroy();
+            await(() -> service.tabs.isEmpty());
+            controller.restart().start().resume().visible();
+            idle();
+            assertEquals(tab.id, activity.snapshot().getString("retry"));
+            action("reconnect", tab.id);
+            assertTrue(views(dialog().getWindow().getDecorView(), EditText.class).get(0).getText().toString().isEmpty());
+            dialog().getButton(-2).performClick();
+        } finally { server.destroy(); }
+    }
+
+    @Test public void disconnectOnlyRequestedSessionFromConnections() throws Exception {
+        Process server = new ProcessBuilder("python3", System.getProperty("ssh.fixture"))
+            .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (BufferedReader lines = new BufferedReader(new InputStreamReader(server.getInputStream()))) {
+            int port = Integer.parseInt(lines.readLine());
+            String fingerprint = lines.readLine();
+            for (int i = 0; i < 2; i++) {
+                Connection.Login login = new Connection.Login("127.0.0.1", port, "alice", 30, 3,
+                    "test-alice".getBytes(UTF_8), null);
+                service.connect(login, null, null, false);
+                ShellService.Tab tab = service.selected;
+                if (i == 0) {
+                    await(() -> tab.pending != null);
+                    assertEquals(fingerprint, tab.pending);
+                    dialog().getButton(-1).performClick();
+                }
+                await(() -> tab.ready && tab.snapshot().length > 0);
+                activity.onBackPressed();
+            }
+            ShellService.Tab first = service.tabs.get(0), second = service.tabs.get(1);
+            assertEquals(first.address, second.address);
+            assertEquals(1, first.number);
+            assertEquals(2, second.number);
+            assertEquals(2, activity.snapshot().getJSONArray("sessions").getJSONObject(1).getInt("number"));
+            action("confirm_disconnect", first.id);
+            assertTrue(shadowOf(dialog()).getMessage().toString().contains("#1"));
+            assertNull(service.selected);
+            dialog().getButton(-2).performClick();
+            idle();
+            assertTrue(first.ready && second.ready);
+            action("confirm_disconnect", first.id);
+            dialog().getButton(-1).performClick();
+            idle();
+            assertNull(service.selected);
+            assertEquals(Collections.singletonList(second), service.tabs);
+            assertEquals(2, second.number);
+            assertFalse(activity.snapshot().has("retry"));
+            assertEquals(second.id, activity.snapshot().getJSONArray("sessions").getJSONObject(0).getString("id"));
+            action("confirm_disconnect", first.id);
+            second.send("alive".getBytes(UTF_8));
+            await(() -> new String(second.snapshot(), UTF_8).equals("alice$ alive"));
+            action("confirm_disconnect", second.id);
+            dialog().getButton(-1).performClick();
+            idle();
+            assertTrue(service.tabs.isEmpty());
+            assertEquals(1, activity.snapshot().getJSONArray("recent").length());
         } finally { server.destroy(); }
     }
 
@@ -274,6 +603,8 @@ public class MobileTest {
             b.send("second".getBytes(UTF_8));
             await(() -> new String(a.snapshot(), UTF_8).equals("alice$ first")
                 && new String(b.snapshot(), UTF_8).equals("bob$ second"));
+            for (String key : Arrays.asList("←", "↑", "↓", "→", "Ctrl+C", "Ctrl+D", "Enter")) click(key);
+            await(() -> new String(b.snapshot(), UTF_8).endsWith("\033[D\033[A\033[B\033[C\003\004\r"));
             click("Disconnect");
             dialog().getButton(-1).performClick();
             idle();
@@ -295,6 +626,43 @@ public class MobileTest {
         assertThrows(IllegalArgumentException.class, () -> activity.perform("connect", key));
         add("alice", "private");
         assertThrows(IllegalArgumentException.class, () -> activity.perform("delete", "alice@192.0.2.10:22"));
+    }
+
+    @Test public void terminalControlsFollowSessionAndShortcuts() throws Exception {
+        add("alice", "");
+        activity.getSharedPreferences("settings", 0).edit().putStringSet("shortcuts", Collections.singleton("Tab")).apply();
+        ShellService.Tab a = service.new Tab(), b = service.new Tab();
+        a.address = "alice@192.0.2.10:22";
+        a.status = "Connecting";
+        service.tabs.add(a);
+        service.select(a);
+        assertTrue(views(root(), TextView.class).stream().anyMatch(t -> "server".contentEquals(t.getText())));
+        assertTrue(views(root(), TextView.class).stream().anyMatch(t -> "Connecting".contentEquals(t.getText())));
+        assertEquals(3, views(root(), Button.class).size());
+        click("Tab");
+        click("Quick commands");
+        assertEquals("Quick command", shadowOf(dialog()).getTitle());
+        dialog().getButton(-2).performClick();
+        idle();
+        a.ready = true;
+        a.status = "Connected";
+        b.address = "bob";
+        service.tabs.add(b);
+        activity.changed();
+        assertTrue(views(root(), TextView.class).stream().anyMatch(t -> a.address.contentEquals(t.getText())));
+        assertEquals(5, views(root(), Button.class).size());
+        click("Ports");
+        dialog().getButton(-2).performClick();
+        idle();
+        android.webkit.WebView web = views(root(), android.webkit.WebView.class).get(0);
+        service.tabs.remove(b);
+        activity.changed();
+        assertEquals(3, views(root(), Button.class).size());
+        assertSame(web, views(root(), android.webkit.WebView.class).get(0));
+        click("Disconnect");
+        dialog().getButton(-2).performClick();
+        idle();
+        assertSame(a, service.selected);
     }
 
     @Test public void switchSessions() {
@@ -348,8 +716,6 @@ public class MobileTest {
         assertTrue(accounts.contains(id));
         assertFalse(activity.snapshot().getBoolean("previews"));
         action("previews", "");
-        dialog().getButton(-1).performClick();
-        idle();
         assertTrue(activity.snapshot().getBoolean("previews"));
         ShellService.Tab tab = service.new Tab();
         tab.preview = "temporary";
@@ -400,13 +766,320 @@ public class MobileTest {
         static final Map<String,byte[]> data = new HashMap<>();
         static int operations, cancelAt;
         @org.robolectric.annotation.Implementation
-        public static void authenticate(Activity activity, String identity, byte[] input, boolean save,
-                                        java.util.function.Consumer<byte[]> done, java.util.function.Consumer<String> failed) {
-            if (++operations == cancelAt) { failed.accept("Cancelled"); return; }
-            if (save) data.put(identity, input.clone());
-            done.accept(save ? "opaque".getBytes(UTF_8) : data.get(identity).clone());
+        public static javax.crypto.SecretKey localKey() {
+            return new javax.crypto.spec.SecretKeySpec(new byte[32], "AES");
+        }
+
+        @org.robolectric.annotation.Implementation
+        public static void verify(Activity activity, String title, Runnable done,
+                                  java.util.function.Consumer<String> failed) {
+            if (++operations == cancelAt) failed.accept("Cancelled");
+            else done.run();
+        }
+
+        @org.robolectric.annotation.Implementation
+        public static void unlockOld(Activity activity, String identity, byte[] input, String title,
+                                     java.util.function.Consumer<byte[]> done, java.util.function.Consumer<String> failed) {
+            verify(activity, title, () -> done.accept(data.get(identity).clone()), failed);
             Arrays.fill(input, (byte) 0);
         }
+    }
+
+    private AlertDialog nextDialog(AlertDialog previous) throws Exception {
+        await(() -> ShadowAlertDialog.getLatestAlertDialog() != previous);
+        return dialog();
+    }
+
+    private AlertDialog exportDialog() throws Exception {
+        AlertDialog previous = ShadowAlertDialog.getLatestAlertDialog();
+        action("backup_export", "");
+        return nextDialog(previous);
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void onlyExportVerifiesDuringBackupRoundTrip() throws Exception {
+        org.json.JSONArray entries = new org.json.JSONArray();
+        for (int i = 0; i < 12; i++) {
+            JSONObject host = new JSONObject().put("alias", "host" + i).put("hostname", "test.local")
+                .put("port", 2200 + i).put("user", "test");
+            entries.put(new JSONObject().put("host", host).put("password", "fixture-" + i));
+        }
+        entries.getJSONObject(0).put("desktop", new JSONObject().put("manual",
+            new JSONObject().put("config", "Host test")));
+        android.net.Uri input = android.net.Uri.parse("content://test/one-shot.sshk");
+        File output = new File(activity.getCacheDir(), "batch-out.sshk");
+        byte[] archive = Backup.seal(entries, "sample".toCharArray());
+        int[] reads = {0};
+        shadowOf(activity.getContentResolver()).registerInputStreamSupplier(input,
+            () -> new ByteArrayInputStream(++reads[0] == 1 ? archive : new byte[0]));
+        int before = TestVault.operations;
+        AlertDialog previous = ShadowAlertDialog.getLatestAlertDialog();
+        activity.onActivityResult(13, Activity.RESULT_OK, new Intent().setData(input));
+        AlertDialog password = nextDialog(previous);
+        views(password.getWindow().getDecorView(), EditText.class).get(0).setText("sample");
+        password.getButton(-1).performClick();
+        nextDialog(password).getButton(-1).performClick();
+        await(() -> accounts.getAll().size() == 12);
+        assertEquals(before, TestVault.operations);
+        assertEquals(1, reads[0]);
+        assertFalse(accounts.getAll().toString().contains("fixture-"));
+        SharedPreferences flags = activity.getSharedPreferences("settings", 0);
+        assertTrue(flags.contains(Backup.MANUAL));
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        AlertDialog save = nextDialog(review);
+        save.getButton(-1).performClick();
+        idle();
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(activity).getNextStartedActivity().getAction());
+        android.net.Uri destination = android.net.Uri.parse("content://test/backup.sshk");
+        shadowOf(activity.getContentResolver()).registerOutputStream(destination, new FileOutputStream(output));
+        activity.onActivityResult(14, Activity.RESULT_OK, new Intent().setData(destination));
+        await(() -> flags.getAll().keySet().stream().anyMatch(k -> k.startsWith("recovery:")));
+        assertEquals(before + 1, TestVault.operations);
+        assertTrue(output.length() > 0);
+        Map<String, ?> saved = accounts.getAll();
+        accounts.edit().clear().apply();
+        activity.onActivityResult(13, Activity.RESULT_OK, new Intent().setData(android.net.Uri.fromFile(output)));
+        nextDialog(save).getButton(-1).performClick();
+        await(() -> accounts.getAll().size() == 12);
+        assertEquals(before + 1, TestVault.operations);
+        assertNotEquals(saved, accounts.getAll());
+        // Restoring the exported theme recreates the activity.
+        activity = Robolectric.buildActivity(MainActivity.class).setup().get();
+        idle();
+        String account = "test@test.local:2207";
+        byte[] blob = Base64.getDecoder().decode(new JSONObject(accounts.getString(account, "")).getString("secret"));
+        try (Credentials session = new Credentials()) {
+            assertEquals("fixture-7", new String(session.convert(account, blob.clone(), false), UTF_8));
+            assertThrows(java.security.GeneralSecurityException.class, () ->
+                session.convert("other@test.local:2207", blob, false));
+        }
+        assertEquals(before + 1, TestVault.operations);
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void revealMatchesDesktopAndAllowsScreenshots() throws Exception {
+        int before = TestVault.operations;
+        assertEquals(0, activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE);
+        add("alice", "");
+        String id = "alice@192.0.2.10:22";
+        action("edit", id);
+        AlertDialog edit = dialog();
+        assertEquals(0, edit.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE);
+        views(edit.getWindow().getDecorView(), EditText.class).get(4).setText("fixture-password");
+        edit.getButton(-1).performClick();
+        await(() -> !edit.isShowing());
+        assertFalse(accounts.getString(id, "").contains("fixture-password"));
+        assertEquals(before, TestVault.operations);
+
+        TestVault.cancelAt = before + 1;
+        action("reveal", id);
+        assertSame(edit, ShadowAlertDialog.getLatestAlertDialog());
+        TestVault.cancelAt = -1;
+        action("reveal", id);
+        AlertDialog shown = nextDialog(edit);
+        assertEquals(before + 2, TestVault.operations);
+        assertEquals(0, shown.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE);
+        List<TextView> text = views(shown.getWindow().getDecorView(), TextView.class);
+        TextView secret = text.stream().filter(t -> t.getText().toString().equals("fixture-password")).findFirst().get();
+        assertTrue(text.stream().anyMatch(t -> t.getText().toString().contains("30s")));
+        shown.getButton(-3).performClick();
+        assertEquals("fixture-password", activity.getSystemService(ClipboardManager.class)
+            .getPrimaryClip().getItemAt(0).getText().toString());
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(30));
+        assertFalse(shown.isShowing());
+        assertEquals("", secret.getText().toString());
+        action("reveal", id);
+        AlertDialog again = nextDialog(shown);
+        activity.onPause();
+        idle();
+        assertFalse(again.isShowing());
+        assertEquals(before + 3, TestVault.operations);
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void exportsFailClosedOnCancellation() throws Exception {
+        while (shadowOf(activity).getNextStartedActivity() != null) { /* Drain startup permissions. */ }
+        add("alice", "");
+        int before = TestVault.operations;
+        TestVault.cancelAt = before + 1;
+        action("config_export", "");
+        assertNull(shadowOf(activity).getNextStartedActivity());
+        TestVault.cancelAt = before + 2;
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        idle();
+        assertSame(review, ShadowAlertDialog.getLatestAlertDialog());
+        assertNull(shadowOf(activity).getNextStartedActivity());
+        TestVault.cancelAt = -1;
+        action("config_export", "");
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(activity).getNextStartedActivity().getAction());
+        assertEquals(before + 3, TestVault.operations);
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void oldRecordsRequireExplicitUpgradeAndCancelStopsTheChain() throws Exception {
+        for (int i = 0; i < 2; i++) {
+            JSONObject h = new JSONObject().put("host", "legacy.test").put("user", "test")
+                .put("port", 22 + i).put("secret", "b2xk");
+            TestVault.data.put(Backup.id(h), ("sample-" + i).getBytes(UTF_8));
+            accounts.edit().putString(Backup.id(h), h.toString()).apply();
+        }
+        int before = TestVault.operations;
+        Map<String, ?> original = accounts.getAll();
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        AlertDialog first = nextDialog(review);
+        assertEquals(before, TestVault.operations);
+        first.getButton(-1).performClick();
+        nextDialog(first).getButton(-2).performClick();
+        idle();
+        assertEquals(before + 1, TestVault.operations);
+        assertEquals(original, accounts.getAll());
+
+        review = exportDialog();
+        review.getButton(-1).performClick();
+        first = nextDialog(review);
+        first.getButton(-1).performClick();
+        AlertDialog second = nextDialog(first);
+        second.getButton(-1).performClick();
+        AlertDialog save = nextDialog(second);
+        save.getButton(-2).performClick();
+        idle();
+        assertEquals(before + 3, TestVault.operations);
+        assertEquals(original, accounts.getAll());
+    }
+
+    private AlertDialog exportLegacy() throws Exception {
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        AlertDialog upgrade = nextDialog(review);
+        upgrade.getButton(-1).performClick();
+        AlertDialog save = nextDialog(upgrade);
+        save.getButton(-1).performClick();
+        idle();
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(activity).getNextStartedActivity().getAction());
+        return save;
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void upgradeOnlyAfterSuccessfulFileCloseAndRetryWithoutAuthentication() throws Exception {
+        String id = "test@old.test:22";
+        String old = new JSONObject().put("host","old.test").put("user","test")
+            .put("port",22).put("secret","b2xk").toString();
+        accounts.edit().putString(id, old).apply();
+        TestVault.data.put(id, "test-password".getBytes(UTF_8));
+        SharedPreferences flags = activity.getSharedPreferences("settings", 0);
+        exportLegacy();
+        activity.onActivityResult(14, Activity.RESULT_CANCELED, null);
+        assertEquals(old, accounts.getString(id,""));
+
+        AlertDialog save = exportLegacy();
+        int before = TestVault.operations;
+        android.net.Uri bad = android.net.Uri.parse("content://test/full");
+        shadowOf(activity.getContentResolver()).registerOutputStream(bad, new ByteArrayOutputStream() {
+            @Override public void close() throws IOException { throw new IOException("no space"); }
+        });
+        activity.onActivityResult(14, Activity.RESULT_OK, new Intent().setData(bad));
+        AlertDialog retry = nextDialog(save);
+        assertEquals(old, accounts.getString(id, ""));
+        assertTrue(flags.getAll().isEmpty());
+        retry.getButton(-1).performClick();
+        idle();
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(activity).getNextStartedActivity().getAction());
+        android.net.Uri ok = android.net.Uri.parse("content://test/new");
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        shadowOf(activity.getContentResolver()).registerOutputStream(ok, data);
+        activity.onActivityResult(14, Activity.RESULT_OK, new Intent().setData(ok));
+        await(() -> flags.contains("recovery:" + SshKeys.digest(data.toByteArray())));
+        assertTrue(Backup.encrypted(data.toString("UTF-8")));
+        assertNotEquals(old, accounts.getString(id,""));
+        assertEquals(before, TestVault.operations);
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        nextDialog(review).getButton(-2).performClick();
+        idle();
+        assertEquals(before + 1, TestVault.operations);
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void wrappedCredentialUpgradesWithOneExportCheck() throws Exception {
+        String id = "test@wrapped.test:22";
+        byte[] key = new byte[32];
+        Arrays.fill(key, (byte) 7);
+        TestVault.data.put(Credentials.WRAP_ID, key);
+        activity.getSharedPreferences("credential-key", 0).edit().putString("wrapped", "b2xk").apply();
+        byte[] prefix = "SSHK-AES2:".getBytes(UTF_8);
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"));
+        cipher.updateAAD(prefix);
+        cipher.updateAAD(id.getBytes(UTF_8));
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        bytes.write(prefix);
+        bytes.write(cipher.getIV());
+        bytes.write(cipher.doFinal("fixture".getBytes(UTF_8)));
+        String old = new JSONObject().put("host","wrapped.test").put("user","test")
+            .put("port",22).put("secret",Base64.getEncoder().encodeToString(bytes.toByteArray())).toString();
+        accounts.edit().putString(id, old).apply();
+        int before = TestVault.operations;
+        action("connect", id);
+        assertEquals(before, TestVault.operations);
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        AlertDialog save = nextDialog(review);
+        save.getButton(-1).performClick();
+        idle();
+        android.net.Uri ok = android.net.Uri.parse("content://test/wrapped");
+        shadowOf(activity.getContentResolver()).registerOutputStream(ok, new ByteArrayOutputStream());
+        activity.onActivityResult(14, Activity.RESULT_OK, new Intent().setData(ok));
+        await(() -> !old.equals(accounts.getString(id, "")));
+        byte[] updated = Base64.getDecoder().decode(new JSONObject(accounts.getString(id, "")).getString("secret"));
+        assertTrue(Credentials.current(updated));
+        try (Credentials session = new Credentials()) {
+            assertEquals("fixture", new String(session.convert(id, updated, false), UTF_8));
+        }
+        assertEquals(before + 1, TestVault.operations);
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void backgroundDuringUpgradeDoesNotContinuePrompting() throws Exception {
+        String id = "test@old.test:22";
+        String old = new JSONObject().put("host","old.test").put("user","test")
+            .put("port",22).put("secret","b2xk").toString();
+        accounts.edit().putString(id, old).apply();
+        TestVault.data.put(id, "test-password".getBytes(UTF_8));
+        accounts.edit().putString("other@old.test:22", new JSONObject(old).put("user", "other").toString()).apply();
+        TestVault.data.put("other@old.test:22", "other-password".getBytes(UTF_8));
+        int before = TestVault.operations;
+        AlertDialog review = exportDialog();
+        review.getButton(-1).performClick();
+        AlertDialog upgrade = nextDialog(review);
+        upgrade.getButton(-1).performClick();
+        AlertDialog verify = nextDialog(upgrade);
+        activity.onStop();
+        idle();
+        assertFalse(verify.isShowing());
+        assertEquals(before + 1, TestVault.operations);
+        assertEquals(old, accounts.getString(id, ""));
+    }
+
+    @Test @Config(shadows = TestVault.class)
+    public void exportNeverOverwritesNewerLocalCredentials() throws Exception {
+        String id = "test@old.test:22";
+        JSONObject h = new JSONObject().put("host","old.test").put("user","test")
+            .put("port",22).put("secret","b2xk");
+        accounts.edit().putString(id, h.toString()).apply();
+        TestVault.data.put(id, "test-password".getBytes(UTF_8));
+        exportLegacy();
+        String newer = h.put("secret","bmV3").toString();
+        accounts.edit().putString(id, newer).apply();
+        android.net.Uri ok = android.net.Uri.parse("content://test/changed");
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        shadowOf(activity.getContentResolver()).registerOutputStream(ok, data);
+        activity.onActivityResult(14, Activity.RESULT_OK, new Intent().setData(ok));
+        SharedPreferences flags = activity.getSharedPreferences("settings", 0);
+        await(() -> flags.contains("recovery:" + SshKeys.digest(data.toByteArray())));
+        assertEquals(newer, accounts.getString(id,""));
     }
 
     private void importDesktop(java.nio.file.Path dir) throws Exception {
@@ -426,14 +1099,14 @@ public class MobileTest {
         String root = System.getenv("KEEPER_EXCHANGE");
         org.junit.Assume.assumeNotNull(root);
         java.nio.file.Path dir = java.nio.file.Paths.get(root);
-        TestVault.cancelAt = 2;
+
+        int checks = TestVault.operations;
         importDesktop(dir);
-        assertTrue(accounts.getAll().isEmpty());
-        assertTrue(activity.getSharedPreferences("settings", 0).getAll().isEmpty());
-        TestVault.cancelAt = -1;
-        importDesktop(dir);
+        await(() -> accounts.getAll().size() == 2);
+        assertEquals(checks, TestVault.operations);
         // Restoring the desktop appearance recreates the dashboard.
-        activity = Robolectric.buildActivity(MainActivity.class).setup().get();
+        controller = Robolectric.buildActivity(MainActivity.class).setup();
+        activity = controller.get();
         idle();
         assertEquals("light", activity.snapshot().getString("theme"));
         assertEquals(2, accounts.getAll().size());
@@ -450,11 +1123,13 @@ public class MobileTest {
             String original = "alice@relay.example.org:22", dest = "bob@example.org:2222";
             JSONObject relay = new JSONObject(accounts.getString(original, "")).put("host", "127.0.0.1").put("port", port);
             JSONObject inside = new JSONObject(accounts.getString(dest, "")).put("jump", Backup.id(relay));
+            relay.put("enabled", true).put("interval", 60);
+            inside.put("enabled", true).put("interval", 60);
             accounts.edit().remove(original).putString(Backup.id(relay), relay.toString()).putString(dest, inside.toString()).apply();
             int before = TestVault.operations;
             action("connect", dest);
             await(() -> service.selected != null && service.selected.pending != null);
-            assertEquals(before + 2, TestVault.operations);
+            assertEquals(before, TestVault.operations);
             assertEquals(lines.readLine(), service.selected.pending);
             dialog().getButton(-1).performClick();
             await(() -> service.selected.pending != null);
@@ -462,6 +1137,15 @@ public class MobileTest {
             await(() -> service.selected.ready && service.selected.snapshot().length > 0);
             assertEquals("bob$ ", new String(service.selected.snapshot(), UTF_8));
             assertFalse(new JSONObject(accounts.getString(dest, "")).optBoolean("verified"));
+            ShellService.Tab tab = service.selected;
+            controller.pause().stop();
+            assertEquals(Set.of("heartbeat alice", "heartbeat bob"),
+                Set.of(nextHeartbeat(lines), nextHeartbeat(lines)));
+            controller.restart().start().resume().visible();
+            idle();
+            assertSame(tab, service.selected);
+            tab.send("still here".getBytes(UTF_8));
+            await(() -> new String(tab.snapshot(), UTF_8).equals("bob$ still here"));
             service.onStartCommand(new Intent("disconnect"), 0, 1);
         } finally { server.destroy(); }
     }
@@ -507,7 +1191,7 @@ public class MobileTest {
         Map<String,String> legacy = new HashMap<>(hosts);
         JSONObject old = new JSONObject(legacy.get(relay));
         old.remove("certificate");
-        old.remove("certificate_file");
+        old.put("certificate_file", "~/.ssh/local-cert.pub");
         legacy.put(relay, old.toString());
         Backup repair = Backup.preview(Backup.open(file, pass), legacy, prefs);
         assertEquals(1, repair.certificates);
@@ -516,6 +1200,7 @@ public class MobileTest {
         assertTrue(repair.keys.files.isEmpty());
         repair.omitKeys(legacy);
         assertFalse(repair.accounts.get(relay).has("certificate"));
+        assertEquals("~/.ssh/local-cert.pub", repair.accounts.get(relay).getString("certificate_file"));
         assertEquals(shared, repair.accounts.get(relay).getString("key"));
         legacy.put(relay, old.put("key", "ssh-key:different").toString());
         Backup unrelated = Backup.preview(Backup.open(file, pass), legacy, prefs);

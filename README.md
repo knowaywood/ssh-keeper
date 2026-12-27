@@ -40,10 +40,12 @@ Download the installer for your platform from [GitHub Releases](https://github.c
 - **macOS (Apple Silicon)**: `ssh-keeper-gui-macos-arm64.dmg`
 - **Linux (x64)**: `ssh-keeper-gui-linux-x64.AppImage` or `ssh-keeper-gui-linux-x64.deb`
 - **Ubuntu (ARM64)**: `ssh-keeper-gui-linux-arm64.deb` or `ssh-keeper-cli-linux-arm64`
-- **Android 11+** — [ssh-keeper-android.apk](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.16/ssh-keeper-android.apk) for ARM64 and x86-64. [Setup and backup guide](apps/android/README.md)
+- **Android 11+** — [ARM64 phones and tablets](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.16/ssh-keeper-android.apk) · [x86-64 devices and emulators](https://github.com/knowaywood/ssh-keeper/releases/download/v0.1.16/ssh-keeper-android-x86_64.apk). [Setup and backup guide](apps/android/README.md)
 - **Standalone CLI (optional)**: `ssh-keeper-cli-*`
 
 On Ubuntu ARM64, install the downloaded desktop package with `sudo apt install ./ssh-keeper-gui-linux-arm64.deb`. It includes the VS Code SSH proxy.
+
+On Apple Silicon, open the DMG, drag **SSH Keeper** into **Applications**, eject the image, and launch the app from **Applications**. Builds using the macOS configuration in this branch have an ad hoc signature and lack Apple notarization. If macOS cannot verify the developer, confirm the download came from a trusted release before choosing **System Settings → Privacy & Security → Open Anyway**. If macOS reports damage, stop and compare the DMG's SHA-256 with the release checksum. See [Apple's guidance](https://support.apple.com/102445).
 
 ## Moving hosts and passwords between devices
 

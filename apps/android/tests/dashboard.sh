@@ -14,16 +14,17 @@ const calls = [];
 const keep = {enabled:true,server_alive_interval:30,server_alive_count_max:3,tcp_keep_alive:true};
 const hosts = ["alice", "bob"].map((user, i) => ({
   profile:{alias:i?"beta":"alpha", user, hostname:"192.0.2.1", port:22, notes:i?"work":"home",
-    identity_file:i?"id_ed25519 · example":null,proxy_jump:i?"relay@192.0.2.2:22":null},
+    identity_file:i?"id_ed25519 · example":null,certificate_file:i?"cert.pub":null,remote_path:i?"/srv/project":null,proxy_jump:i?"relay@192.0.2.2:22":null},
   credential_key:user+"@192.0.2.1:22", credential_status:i?"paused":"saved",
   has_password:true, effective_keepalive:keep,
 }));
 let theme = "light";
 const update = {installed:"0.1.15",latest:"0.1.16",phase:"idle",progress:0};
-let sessions=[{id:"abc",address:"bob@192.0.2.1:22",status:"Connected"}];
+let sessions=[{id:"abc",address:"bob@192.0.2.1:22",number:0,status:"Connected"}];
+let pinned=[], retry=null;
 if (mobile) window.__TAURI_INTERNALS__ = {invoke:async (cmd,args) => {
-  if (cmd === "get_dashboard") return {ready:true,theme,hosts,defaults:keep,
-    update:{...update},sessions,appearance:2,font:1,shortcuts:9,previews:false,terminal_type:"xterm-256color",
+  if (cmd === "get_dashboard") return {ready:true,theme,hosts,defaults:keep,pinned,retry,status:retry?"Session ended":null,
+    update:{...update},sessions,appearance:2,font:12,shortcuts:9,previews:false,terminal_type:"xterm-256color",
     buffer:2000,groups:{[hosts[0].credential_key]:"Lab"},recent:[{account:hosts[0].credential_key,temporary:false}]};
   calls.push({cmd,...args});
   if (cmd === "test_host_connection") return {reachable:true,latency_ms:7};
@@ -58,7 +59,7 @@ addEventListener("load", async () => {
         const background = selector => getComputedStyle(document.querySelector(selector)).backgroundColor;
         check(document.documentElement.dataset.theme === mode && background("body") === bg, mode+" background");
         check(background(".host-card") === surface && background("nav") === surface, mode+" surface");
-        check(background(".fab") === primary, mode+" accent");
+        check(background(".add-host") === primary, mode+" accent");
       }
       check(document.body.scrollWidth <= innerWidth,"horizontal overflow");
       check(calls.shift()?.action==="check_update","startup update check");
@@ -75,18 +76,84 @@ addEventListener("load", async () => {
         element.click();
         await pause();
       };
+      check(document.querySelector(".host-search input"),"persistent search");
+      check(cards()[0].textContent.includes("Saved · Unverified") && cards()[0].textContent.includes("30s × 3"),"password and keepalive");
+      check(["Key + cert","Autofill paused","Via relay@192.0.2.2:22","work","/srv/project"].every(
+        text => cards()[1].textContent.includes(text)), "credential and route details");
+      check(!cards()[1].querySelector(".probe"),"no direct test for jump host");
+      await tap(".host-card .probe");
+      check(document.querySelector(".probe").textContent.includes("7 ms") && calls.at(-1).alias === hosts[0].credential_key,"TCP");
+      await tap(".host-tools .open-shell");
+      check(calls.at(-1).action==="connect" && calls.at(-1).id===hosts[0].credential_key,"new terminal");
+      await tap('[aria-label="View password for alpha"]');
+      check(calls.at(-1).action==="reveal" && calls.at(-1).id===hosts[0].credential_key,"verify before reveal");
+      await tap('[aria-label="Edit beta"]');
+      check(calls.at(-1).action==="edit" && calls.at(-1).id===hosts[1].credential_key,"edit paused");
+      await tap(".resume");
+      check(calls.at(-1).action==="session" && calls.at(-1).id==="abc","resume from hosts");
+      await tap('[aria-label="Host list options"]');
+      await tap(".layout-toggle");
+      check(!document.querySelector(".host-tools") && cards()[1].textContent.includes("Autofill paused") &&
+        localStorage.getItem("host-layout")==="compact","compact");
+      const cardStyle = card => {
+        const frame = getComputedStyle(card);
+        const title = getComputedStyle(card.querySelector(".alias"));
+        const address = getComputedStyle(card.querySelector(".copy small"));
+        return [frame.backgroundColor, frame.borderRadius, frame.borderColor, frame.padding,
+          title.fontSize, title.fontWeight, address.fontFamily, address.fontSize].join("|");
+      };
+      const compactStyle = cardStyle(cards()[0]);
+      await tap('[aria-label="Host list options"]');
+      await tap(".layout-toggle");
+      await tap(".backup");
+      await click("Import Backup");
+      check(calls.at(-1).action==="backup_import" && !document.querySelector("dialog"),"home import");
+      await tap(".backup");
+      await click("Export Backup");
+      check(calls.at(-1).action==="backup_export" && !document.querySelector("dialog"),"home export");
+      await tap('[role="switch"]');
+      check(calls.at(-1).action==="set_keepalive" && calls.at(-1).id==="off","quick keepalive");
+      await tap('[aria-label="Global keepalive settings"]');
+      check(calls.at(-1).action==="keepalive","keepalive settings");
+      check(!document.querySelector(".group") && !document.querySelector(".layout-toggle"), "no permanent group bar");
+      await tap('[aria-label="Host list options"]');
       await tap(".group");
       check(cards().length===1 && cards()[0].textContent.includes("alice@"),"group filter");
-      await tap(".back");
+      await tap(".add-host");
+      check(calls.at(-1).action==="add" && calls.at(-1).id==="Lab","add to group");
+      check(!window.dispatchEvent(new Event("keeper-back",{cancelable:true})), "back clears group");
+      await pause();
+      check(cards().length===2,"unfiltered");
+      await tap('[aria-label="Actions for beta"]');
+      await click("Pin to Top");
+      check(calls.at(-1).action==="pin" && calls.at(-1).id===hosts[1].credential_key,"pin action");
+      pinned=[hosts[1].credential_key];
+      window.dispatchEvent(new Event("keeper-refresh"));
+      await pause();
+      check(cards()[0].querySelector('[aria-label="Pinned"]') && cards()[0].textContent.includes("bob@"),"pinned first");
+      await tap(".more");
+      await click("Unpin Host");
+      check(calls.at(-1).action==="unpin","unpin action");
+      pinned=[];
+      window.dispatchEvent(new Event("keeper-refresh"));
+      await pause();
+      await tap('[aria-label="Host list options"]');
       await tap('[aria-label="Reverse sort"]');
       check(cards()[0].textContent.includes("bob@"),"descending alias");
+      await tap('[aria-label="Host list options"]');
       await tap('[aria-label="Reverse sort"]');
       await tap(".more");
       await tap("dialog .probe");
-      check(document.querySelector(".probe").textContent.includes("7 ms") && calls[0].alias === hosts[0].credential_key,"TCP");
+      check(document.querySelector("dialog .probe").textContent.includes("7 ms") && calls.at(-1).alias === hosts[0].credential_key,"menu TCP");
       await click("Edit Host");
       check(calls.at(-1).action === "edit","edit");
-      await tap("header button[aria-label='Search hosts']");
+      search("no such host");
+      await pause();
+      await click("Clear filters");
+      check(cards().length===2,"clear filters");
+      search("/srv/project");
+      await pause();
+      check(cards().length===1 && cards()[0].textContent.includes("bob@"),"search remote path");
       search("WORK");
       await pause();
       check(cards().length===1 && cards()[0].textContent.includes("bob@"),"search notes");
@@ -111,10 +178,49 @@ addEventListener("load", async () => {
       check(!document.querySelector(".session"),"sessions moved out of hosts");
       await click("Connections");
       check(document.body.scrollWidth <= innerWidth,"session overflow");
-      document.querySelector(".session").click();
+      check([...document.querySelectorAll(".connections h2")].map(h => h.textContent).join() ===
+        "Active sessions,Recent connections", "connection sections");
+      check(cards().length === 2 && cards().every(c => cardStyle(c) === compactStyle), "shared host card styling");
+      check(document.querySelector(".session .resume") && document.querySelector(".session .routed") &&
+        document.querySelector(".session").textContent.includes("Connected"), "active jump session");
+      check(document.querySelector(".recent .copy small").textContent === hosts[0].credential_key &&
+        document.querySelector(".recent .host-tags").textContent.includes("30s × 3"), "recent host metadata");
+      document.querySelector(".session .connect").click();
       check(calls.at(-1).action === "session" && calls.at(-1).id === "abc","resume");
+      const disconnect = document.querySelector('.session [aria-label="Disconnect beta"]');
+      check(disconnect && !document.querySelector(".recent .disconnect"), "only active sessions can disconnect");
+      disconnect.scrollIntoView({block:"center"});
+      await pause();
+      const box = disconnect.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      check(box.width >= 44 && box.height >= 44 && hit.closest("button") === disconnect, "disconnect touch target");
+      const before = calls.length;
+      hit.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+      await pause();
+      check(calls.length === before + 1 && calls.at(-1).action === "confirm_disconnect" &&
+        calls.at(-1).id === "abc", "disconnect without opening terminal");
+      check(!document.querySelector(".session .host-tags").textContent.includes("Connected"),"single status badge");
+      sessions=[{...sessions[0],number:1},{...sessions[0],id:"xyz",number:2}];
+      retry="old";
+      window.dispatchEvent(new Event("keeper-refresh"));
+      await pause();
+      check(document.querySelector(".session").textContent.includes("#1"), "session number");
+      await tap('[aria-label="Disconnect beta #2"]');
+      check(calls.at(-1).id==="xyz","numbered session action");
+      await click("Reconnect");
+      check(calls.at(-1).action==="reconnect" && calls.at(-1).id==="old","retry by id");
+      sessions=sessions.slice(0,1);
+      retry=null;
+      window.dispatchEvent(new Event("keeper-refresh"));
+      await pause();
       await tap(".recent");
       check(calls.at(-1).id===hosts[0].credential_key,"reconnect");
+      search("beta");
+      await pause();
+      check(cardStyle(document.querySelector(".match")) === compactStyle &&
+        document.querySelector(".match .routed") && !document.querySelector(".recent"), "matching jump host");
+      await tap(".match");
+      check(calls.at(-1).action==="connect" && calls.at(-1).id===hosts[1].credential_key,"matching host starts new session");
       search("ssh temp@lab.test -p 2022");
       await pause();
       await click("Connect");
@@ -128,6 +234,11 @@ addEventListener("load", async () => {
       await click("Settings");
       check([...document.querySelectorAll(".setting-group h2")].map(h => h.textContent).join() ===
         "General,Backup & configuration,Terminal,About","functional settings sections");
+      const appearance = [...document.querySelectorAll("button.setting")].find(b => b.textContent.startsWith("Font size"));
+      check(appearance?.textContent.includes("12 px"),"terminal font size summary");
+      appearance.click();
+      await pause();
+      check(calls.at(-1).action==="font","terminal font size");
       const sections = [...document.querySelectorAll(".preferences details")];
       check(sections.length === 2 && sections.every(s=>!s.open),"collapsed transfers");
       for (const section of sections) section.querySelector("summary").click();
@@ -167,6 +278,25 @@ addEventListener("load", async () => {
       check(!document.querySelector(".session"),"closed session removed");
       await click("Hosts");
       check(cards().length===1,"preserve filter across tabs");
+      check(!document.querySelector(".resume"),"no stale resume");
+      hosts[1].profile.alias="long-name-".repeat(26);
+      hosts[1].profile.proxy_jump="relay-".repeat(40);
+      hosts[1].profile.remote_path="/long-path".repeat(26);
+      await state("current");
+      check(document.body.scrollWidth <= innerWidth, "long host and route");
+      sessions=[{id:"long",address:hosts[1].credential_key,status:"Authentication required"}];
+      await state("current");
+      await click("Connections");
+      check(document.querySelector(".session .tag-blue") && document.body.scrollWidth <= innerWidth &&
+        document.querySelector(".session").scrollWidth <= document.querySelector(".session").clientWidth,
+        "long connection card");
+      sessions=[];
+      await click("Hosts");
+      hosts.length = 0;
+      await state("current");
+      check(document.querySelector(".empty-hosts").textContent.includes("Import SSH Config"),"first host");
+      await tap(".backup");
+      check(document.querySelector("dialog button:disabled").textContent.includes("Export"),"empty export disabled");
     } else {
       check(cards().length === 1 && cards()[0].textContent.includes("VS Code"),"desktop");
       search("no match");
@@ -236,6 +366,14 @@ addEventListener("load", async () => {
       await click("Keepalive & Security");
       await click("Backup & Restore");
       await click("Import Backup");
+      // File reads run outside Chrome's virtual clock. Poll the actual busy
+      // state at short intervals so virtual time doesn't outrun the file read.
+      const waitForFile = async () => {
+        const input = document.querySelector('.modal input[type=file]');
+        for (let i = 0; input.disabled && i < 1500; i++)
+          await new Promise(resolve => setTimeout(resolve, 4));
+        check(!input.disabled, "backup file read timed out");
+      };
       const choose = async (name, data) => {
         const input = document.querySelector('.modal input[type=file]');
         const files = new DataTransfer();
@@ -243,16 +381,18 @@ addEventListener("load", async () => {
         input.files = files.files;
         input.dispatchEvent(new Event("change", {bubbles:true}));
         await pause();
-        for (let i = 0; input.disabled && i < 60; i++) await pause();
+        await waitForFile();
       };
       await choose("old.sshk","SSH-KEEPER-1:example");
       check(!password(),"system unlock by default");
       await click("Preview Import");
+      await waitForFile();
       for (let i = 0; !password() && i < 100; i++) await pause();
       check(password()?.required,"older encrypted backup needs its original passphrase");
       await choose("new.sshk.json",'{"format":"SSH-KEEPER-PLAIN-1"}');
       check(!password(),"no passphrase for JSON");
       await click("Preview Import");
+      await waitForFile();
       for (let i = 0; !document.querySelector(".modal [name=passwords]") && i < 100; i++) await pause();
       check(!calls.some(c=>c.cmd==="import_backup"),"preview cannot write");
       check(document.querySelector(".modal").textContent.includes("Includes SSH certificates for lab."), "certificate preview");
@@ -278,6 +418,7 @@ addEventListener("load", async () => {
       await click("Import Backup");
       await choose("new.sshk","SSH-KEEPER-1:local");
       await click("Preview Import");
+      await waitForFile();
       for (let i = 0; !document.querySelector(".modal [name=passwords]") && i < 100; i++) await pause();
       check(calls.some(c=>c.cmd==="preview_backup" && c.args.passphrase==="generated-test-code"), "local unlock");
       await click("Cancel");

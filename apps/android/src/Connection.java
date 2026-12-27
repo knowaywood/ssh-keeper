@@ -4,6 +4,9 @@ import com.jcraft.jsch.*;
 import com.jcraft.jsch.Logger;
 import java.io.*;
 import java.util.Arrays;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 final class Connection {
     interface Events {
@@ -20,7 +23,7 @@ final class Connection {
         String hostAlgorithms;
         boolean tcp = true;
         boolean savedGatewayPassword, forwardAgent, interactiveOnly;
-        String profile;
+        String profile, route;
         Login upstream;
         final int port, interval, misses;
         final byte[] password, key;
@@ -52,7 +55,59 @@ final class Connection {
     private volatile boolean cancelled;
     private volatile int cols = 80, rows = 24;
 
+    private final Object heartbeatLock = new Object();
+    private ScheduledThreadPoolExecutor timer;
+    private ScheduledFuture<?> heartbeat;
+    private boolean forwarded;
+
+    void background(boolean hidden) {
+        Connection via = gateway;
+        if (via != null) via.background(hidden);
+        scheduleHeartbeat(hidden);
+    }
+
+    // JSch drives its own heartbeat from socket read timeouts. Forwarded sessions
+    // have no socket, so each inner transport needs an independent timer.
+    private void scheduleHeartbeat(boolean hidden) {
+        synchronized (heartbeatLock) {
+            if (heartbeat != null) {
+                heartbeat.cancel(false);
+                heartbeat = null;
+            }
+            Session s = session;
+            if (cancelled || s == null || !s.isConnected() || (!hidden && !forwarded)) return;
+            int interval = s.getServerAliveInterval();
+            if (interval <= 0) return;
+            if (timer == null) {
+                timer = new ScheduledThreadPoolExecutor(1, task -> {
+                    Thread thread = new Thread(task, "ssh-heartbeat");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                timer.setRemoveOnCancelPolicy(true);
+            }
+            // Send once on leaving the app, then cap the interval on idle mobile links.
+            int delay = hidden ? Math.min(interval, 15_000) : interval;
+            heartbeat = timer.scheduleWithFixedDelay(() -> {
+                if (cancelled || !s.isConnected()) return;
+                try { s.sendKeepAliveMsg(); }
+                catch (Exception ignored) { /* The SSH reader owns disconnect handling. */ }
+            }, hidden ? 0 : delay, delay, TimeUnit.MILLISECONDS);
+        }
+    }
+
     private volatile boolean rejected;
+    private volatile String transportLoss;
+
+    String endReason() {
+        for (Connection via = gateway; via != null; via = via.gateway) {
+            if (via.transportLoss != null) return "Jump host " + via.transportLoss;
+        }
+        if (transportLoss != null) return "SSH " + transportLoss;
+        int status = shell == null ? -1 : shell.getExitStatus();
+        return status >= 0 ? "Shell exited (" + status + ")" : "Shell channel closed";
+    }
+
     boolean gatewayRejected() { return gateway != null && (gateway.rejected || gateway.gatewayRejected()); }
     private volatile JSch agent;
     private volatile boolean challenged;
@@ -160,17 +215,24 @@ final class Connection {
                 public HostKey[] getHostKey(String host, String type) { return getHostKey(); }
             });
             // A server may allow "none". A shell alone is not evidence that
-            // the password was used. Ignore all other diagnostics.
+            // the password was used. Never expose raw transport diagnostics.
             s.setLogger(new Logger() {
                 public boolean isEnabled(int level) { return level == Logger.INFO; }
                 public void log(int level, String line) {
                     if ("Next authentication method: password".equals(line)) passwordAttempted = true;
+                }
+                public void log(int level, String line, Throwable cause) {
+                    if (!cancelled && line.startsWith("Caught an exception, leaving main loop"))
+                        transportLoss = cause instanceof java.net.SocketTimeoutException
+                            ? "connection timed out" : "connection lost";
                 }
             });
             if (login.key == null && !login.interactiveOnly) s.setPassword(login.password);
             s.setServerAliveCountMax(login.misses);
             s.setServerAliveInterval(login.interval * 1000);
             s.connect(20000);
+            forwarded = proxy != null;
+            if (forwarded) scheduleHeartbeat(false);
             if (login.forwardAgent && login.key != null) agent = client;
 
             if (cancelled) throw new IOException("Session canceled");
@@ -294,6 +356,9 @@ final class Connection {
 
     void close() {
         cancelled = true;
+        synchronized (heartbeatLock) {
+            if (timer != null) timer.shutdown();
+        }
         synchronized (this) {
             dynamic.values().forEach(DynamicForward::close);
             dynamic.clear();

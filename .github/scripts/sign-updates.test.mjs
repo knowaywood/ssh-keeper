@@ -57,6 +57,10 @@ test("sign all installer formats and preserve v0.1.1 download links", (t) => {
     assert.ok(comment.endsWith(`\tfile:ssh-keeper-gui-${name}\tversion:0.1.4`));
   }
   assert.equal(manifest.android, undefined);
+  // The optional emulator build must never become the default phone update.
+  writeFileSync(join(assets, "ssh-keeper-android-x86_64.apk"), "x86_64");
+  sign();
+  assert.equal(JSON.parse(readFileSync(join(assets, "latest.json"), "utf8")).android, undefined);
   writeFileSync(join(assets, "ssh-keeper-android.apk"), "abc");
   sign();
   assert.deepEqual(JSON.parse(readFileSync(join(assets, "latest.json"), "utf8")).android, {

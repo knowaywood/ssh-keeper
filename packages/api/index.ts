@@ -11,9 +11,9 @@ export const testHostConnection = (alias: string) =>
 type MobileAction =
   | "quick" | "clear_recent" | "buffer" | "term"
   | "shortcuts" | "previews" | "confirm_delete"
-  | "appearance" | "font" | "keepalive"
+  | "appearance" | "font" | "keepalive" | "set_keepalive"
   | "agent" | "interactive" | "manage_keys" | "password" | "backup_import" | "backup_export" | "config_folder" | "config_archive" | "config_import" | "config_export"
   | "check_update" | "download_update" | "cancel_update" | "install_update"
-  | "add" | "edit" | "connect" | "key" | "reveal" | "session";
+  | "add" | "edit" | "connect" | "key" | "reveal" | "session" | "confirm_disconnect" | "pin" | "unpin" | "reconnect";
 export const mobileAction = (action: MobileAction, id = "") =>
   invoke<void>("mobile_action", { action, id });

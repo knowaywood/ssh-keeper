@@ -7,6 +7,12 @@ export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 sdk="$ANDROID_HOME"
 export NDK_HOME="${NDK_HOME:-$sdk/ndk/27.2.12479018}"
 export PATH="${BUILD_TOOLS:-$sdk/build-tools/35.0.0}:$PATH"
+export KEEPER_ANDROID_ABI="${KEEPER_ANDROID_ABI:-arm64-v8a}"
+case "$KEEPER_ANDROID_ABI" in
+  arm64-v8a) suffix="" ;;
+  x86_64) suffix="-x86_64" ;;
+  *) echo "Unsupported KEEPER_ANDROID_ABI: $KEEPER_ANDROID_ABI" >&2; exit 1 ;;
+esac
 
 fetch() {
   if [ ! -f "$out/$1" ]; then curl -fsSL "$2" -o "$out/$1.part"; mv "$out/$1.part" "$out/$1"; fi
@@ -35,6 +41,11 @@ unzip -p "$out/jsch.jar" 'META-INF/LICENSE*' > "$tmp/assets/jsch.LICENSE"
   gradle --console plain "$@" :assembleRelease
 )
 zipalign -f -P 16 4 build/outputs/apk/release/ssh-keeper-release-unsigned.apk "$tmp/aligned.apk"
+abis=$(unzip -Z1 "$tmp/aligned.apk" | awk -F/ '$1 == "lib" {print $2}' | sort -u)
+if [[ "$abis" != "$KEEPER_ANDROID_ABI" ]]; then
+  echo "Expected only $KEEPER_ANDROID_ABI in APK, found: $abis" >&2
+  exit 1
+fi
 if [ -n "${ANDROID_RELEASE_KEYSTORE:-}" ]; then
   key="$ANDROID_RELEASE_KEYSTORE"
   password=env:ANDROID_RELEASE_PASSWORD
@@ -52,9 +63,9 @@ else
 fi
 sign=(apksigner)
 if [ -n "${APKSIGNER_JAR:-}" ]; then sign=(java -cp "$APKSIGNER_JAR:$(dirname "$APKSIGNER_JAR")/apksig.jar" com.android.apksigner.ApkSignerTool); fi
-apk="$out/ssh-keeper-android.apk"
+apk="$out/ssh-keeper-android$suffix.apk"
 for arg in "$@"; do
-  if [ "$arg" = "-PkeeperPreview" ]; then apk="$out/ssh-keeper-preview.apk"; fi
+  if [ "$arg" = "-PkeeperPreview" ]; then apk="$out/ssh-keeper-preview$suffix.apk"; fi
 done
 "${sign[@]}" sign --ks "$key" --ks-pass "$password" --out "$apk" "$tmp/aligned.apk"
 "${sign[@]}" verify --verbose "$apk"

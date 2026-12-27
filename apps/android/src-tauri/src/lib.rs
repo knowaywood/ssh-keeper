@@ -20,6 +20,7 @@ struct Account {
 struct Session {
     id: String,
     address: String,
+    number: u32,
     preview: Option<String>,
     status: String,
 }
@@ -53,6 +54,8 @@ struct Snapshot {
     groups: std::collections::HashMap<String, String>,
     update: Update,
     sessions: Vec<Session>,
+    pinned: Vec<String>,
+    retry: Option<String>,
     status: Option<String>,
     ready: bool,
 }
@@ -72,6 +75,8 @@ struct Dashboard {
     groups: std::collections::HashMap<String, String>,
     update: Update,
     sessions: Vec<Session>,
+    pinned: Vec<String>,
+    retry: Option<String>,
     status: Option<String>,
     ready: bool,
 }
@@ -111,6 +116,8 @@ async fn get_dashboard(native: Native<'_>) -> Result<Dashboard, String> {
         groups: snapshot.groups,
         update: snapshot.update,
         sessions: snapshot.sessions,
+        pinned: snapshot.pinned,
+        retry: snapshot.retry,
         status: snapshot.status,
         ready: snapshot.ready,
     })

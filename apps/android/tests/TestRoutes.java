@@ -19,7 +19,7 @@ public class TestRoutes {
                     args.length == 5 ? "test-gateway".getBytes(UTF_8) : "test-pass".getBytes(UTF_8),
                     args.length == 5 ? null : Files.readAllBytes(Paths.get(args[5])));
                 Connection.Login target = new Connection.Login(routed ? "internal.test" : "127.0.0.1",
-                    routed ? 2222 : port, user, 30, 3, "test-pass".getBytes(UTF_8),
+                    routed ? 2222 : port, user, routed && args.length == 7 ? 1 : 30, 3, "test-pass".getBytes(UTF_8),
                     Files.readAllBytes(Paths.get(routed ? args[4] : args[1])));
                 if (routed && args.length == 7) target.certificate = Files.readAllBytes(Paths.get(args[6]));
                 Connection c = new Connection();
@@ -33,17 +33,26 @@ public class TestRoutes {
                     public void ready() {
                         try {
                             bothReady.await(10, TimeUnit.SECONDS);
+                            if (routed && args.length == 6) {
+                                c.background(true);
+                                Thread.sleep(16_500);
+                                c.background(false);
+                            }
+                            if (routed && args.length == 7) Thread.sleep(2200);
                             try (RemoteFiles files = c.files()) {
                                 String home = files.home();
                                 String path = RemoteFiles.child(home, "测试 " + user + ".txt");
-                                files.upload(path, new ByteArrayInputStream(user.getBytes(UTF_8)));
+                                long[] transferred = {0, 0};
+                                files.upload(path, new ByteArrayInputStream(user.getBytes(UTF_8)), n -> transferred[0] = n);
+                                assert transferred[0] == user.getBytes(UTF_8).length;
                                 assert files.list(home).size() == 1;
                                 try {
-                                    files.upload(path, new ByteArrayInputStream(new byte[0]));
+                                    files.upload(path, new ByteArrayInputStream(new byte[0]), n -> {});
                                     throw new AssertionError("overwrote existing file");
                                 } catch (IOException expected) {}
                                 ByteArrayOutputStream data = new ByteArrayOutputStream();
-                                files.download(path, data);
+                                files.download(path, data, n -> transferred[1] = n);
+                                assert transferred[1] == data.size();
                                 assert data.toString("UTF-8").equals(user);
                             }
                             c.send(user.getBytes(UTF_8));
@@ -61,6 +70,6 @@ public class TestRoutes {
             }));
         }
         pool.shutdown();
-        for (Future<?> run : runs) run.get(20, TimeUnit.SECONDS);
+        for (Future<?> run : runs) run.get(30, TimeUnit.SECONDS);
     }
 }

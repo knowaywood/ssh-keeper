@@ -73,6 +73,13 @@ def ed_key(path):
 
 
 class RouteServer(Server):
+    heartbeats = 0
+
+    def check_global_request(self, kind, msg):
+        if kind == "keepalive@jcraft.com":
+            self.heartbeats += 1
+        return False
+
     def check_auth_publickey(self, username, public):
         if username == "inside" and public == ed_client:
             if require_certificate and (not public.public_blob or public.public_blob.key_blob != ed_certificate):
@@ -132,15 +139,22 @@ def route(sock, server_key):
     try:
         transport.add_server_key(server_key)
         transport.set_subsystem_handler("sftp", paramiko.SFTPServer, TestDirectory)
-        transport.start_server(server=RouteServer())
+        endpoint = RouteServer()
+        transport.start_server(server=endpoint)
         channel = transport.accept(10)
         assert channel
-        if transport.get_username() == "gateway":
+        user = transport.get_username()
+        if user == "gateway":
             route(channel, internal)
         else:
-            channel.sendall(transport.get_username().encode() + b":" + channel.recv(100))
+            data = channel.recv(100)
+            channel.sendall(user.encode() + b":" + data)
             channel.shutdown_write()
             channel.recv(1)
+            if require_certificate and user == "inside":
+                assert endpoint.heartbeats >= 1, "No heartbeat reached the inner SSH session"
+        if len(extra) == 1 and user in ("gateway", "inside"):
+            assert endpoint.heartbeats >= 2, f"Missing initial or periodic background heartbeat on {user}"
     finally:
         try:
             transport.close()

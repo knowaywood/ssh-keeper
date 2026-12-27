@@ -15,7 +15,9 @@ import org.json.*;
 
 final class AppUpdate {
     private static final String REPO = "knowaywood/ssh-keeper";
-    private static final String APK = "ssh-keeper-android.apk";
+    private static String apkName(boolean x86) {
+        return x86 ? "ssh-keeper-android-x86_64.apk" : "ssh-keeper-android.apk";
+    }
     private static final int MAX_SIZE = 128 * 1024 * 1024;
     static final int SOURCE_PERMISSION = 51;
     private final Activity activity;
@@ -51,15 +53,16 @@ final class AppUpdate {
             digest = file.getString("digest");
             if (size < 1 || size > MAX_SIZE || !digest.matches("sha256:[a-f0-9]{64}")) throw new IOException();
         }
-        static Release fromApi(JSONObject info) throws Exception {
+        static Release fromApi(JSONObject info, boolean x86) throws Exception {
             String tag = info.getString("tag_name");
             if (info.optBoolean("draft") || info.optBoolean("prerelease") || !tag.startsWith("v"))
                 throw new IOException();
             JSONArray assets = info.getJSONArray("assets");
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject file = assets.getJSONObject(i);
-                if (APK.equals(file.optString("name"))) return new Release(tag.substring(1), file);
+                if (apkName(x86).equals(file.optString("name"))) return new Release(tag.substring(1), file);
             }
+            if (x86) return null; // Optional build, not published for every release.
             throw new IOException("Missing Android package");
         }
         boolean newer(String local) {
@@ -107,6 +110,9 @@ final class AppUpdate {
     }
 
     private Release latest() throws Exception {
+        String api = "https://api.github.com/repos/" + REPO + "/releases/latest";
+        // latest.json describes the default ARM64 download only.
+        if (BuildConfig.IS_X86_64) return Release.fromApi(metadata(api), true);
         try {
             JSONObject manifest = metadata("https://github.com/" + REPO + "/releases/latest/download/latest.json");
             String version = manifest.getString("version");
@@ -114,7 +120,7 @@ final class AppUpdate {
             if (!manifest.has("android") && version.equals(installed.versionName)) return null;
             return new Release(version, manifest.getJSONObject("android"));
         } catch (Exception unavailable) {
-            return Release.fromApi(metadata("https://api.github.com/repos/" + REPO + "/releases/latest"));
+            return Release.fromApi(metadata(api), false);
         }
     }
 
@@ -147,7 +153,7 @@ final class AppUpdate {
                 if (stale != null) for (File old : stale)
                     if (old.lastModified() < System.currentTimeMillis() - 86400000L) old.delete();
                 file = File.createTempFile("keeper-", ".apk", dir);
-                HttpURLConnection apk = open("https://github.com/" + REPO + "/releases/download/v" + release.version + "/" + APK);
+                HttpURLConnection apk = open("https://github.com/" + REPO + "/releases/download/v" + release.version + "/" + apkName(BuildConfig.IS_X86_64));
                 try (InputStream in = apk.getInputStream(); OutputStream out = new FileOutputStream(file)) {
                     MessageDigest hash = MessageDigest.getInstance("SHA-256");
                     byte[] buffer = new byte[65536];

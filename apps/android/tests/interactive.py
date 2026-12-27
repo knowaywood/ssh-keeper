@@ -22,8 +22,14 @@ if len(sys.argv) > 1:
 
 
 class Shell(paramiko.ServerInterface):
-    def __init__(self):
+    def __init__(self, transport):
+        self.transport = transport
         self.ready = threading.Event()
+
+    def check_global_request(self, kind, msg):
+        if kind == "keepalive@jcraft.com":
+            print("heartbeat " + self.transport.get_username(), flush=True)
+        return False
 
     def check_auth_publickey(self, username, key):
         if client and client == key and key.public_blob and key.public_blob.key_blob == certificates.get(username):
@@ -57,7 +63,7 @@ class Shell(paramiko.ServerInterface):
 def handle(sock):
     with paramiko.Transport(sock) as transport:
         transport.add_server_key(internal if isinstance(sock, paramiko.Channel) else host)
-        session = Shell()
+        session = Shell(transport)
         transport.start_server(server=session)
         channel = transport.accept(10)
         if channel and client and transport.get_username() == "alice":

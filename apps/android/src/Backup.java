@@ -191,9 +191,16 @@ final class Backup {
         } else {
             accounts.forEach((id, host) -> {
                 try {
-                    JSONObject previous = original.containsKey(id) ? new JSONObject((String) original.get(id)) : new JSONObject();
-                    if (!previous.has("key")) host.remove("key");
-                    if (!previous.has("certificate")) host.remove("certificate");
+                    if (original.containsKey(id)) {
+                        // Preview may already have staged a new path for a repaired
+                        // credential. Excluding keys must preserve local paths too.
+                        JSONObject previous = new JSONObject((String) original.get(id));
+                        for (String field : new String[]{"key", "certificate", "identity_file", "certificate_file"})
+                            host.put(field, previous.opt(field));
+                    } else {
+                        host.remove("key");
+                        host.remove("certificate");
+                    }
                 } catch (JSONException invalid) { host.remove("key"); host.remove("certificate"); }
             });
         }
